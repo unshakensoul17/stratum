@@ -1,17 +1,18 @@
-# memlab / hybmem — Hybrid Entropy-Aware Compressed Memory Engine (v0.1)
+# memlab / hybmem — Hybrid Entropy-Aware Compressed Memory Engine (v2.1)
 
-First-principles compressed memory pool (`libhybmem.a`), native Linux **NBD block device** (`hybmem-nbd`), and **Linux 7.0 `scomp_alg` kernel module prototype** (`kmodule/hybmem_comp.ko`) — designed and benchmarked on low-power hardware (**Intel Celeron N4020 @ 1.10 GHz + Micron 1300 SATA SSD**).
+First-principles compressed memory pool (`libhybmem.a`), native Linux **NBD block device** (`hybmem-nbd`), and **Linux 7.0 `scomp_alg` kernel module prototypes** (`kmodule/hybmem_comp.ko`, `kmodule/hybmem_hybrid.ko`) — designed and benchmarked on low-power hardware (**Intel Celeron N4020 @ 1.10 GHz + Micron 1300 SATA SSD**).
 
 ## Architecture (Per 4 KB Page)
 1. **Tier 0a — Zero Page**: `0` bytes stored.
-2. **Tier 0b — Refcounted Same-Page Dedup**: `0` extra bytes stored (automatic tombstone compaction via `dedup_rehash`).
-3. **Tier 1 — `EntropyGate` (256B probe)**: 4 × 64-byte stripe presence bitmap (`>= 150` distinct bytes → instant raw bypass).
+2. **Tier 0b — Adaptive Refcounted Same-Page Dedup**: `0` extra bytes stored (auto tombstone compaction via `dedup_rehash`; after 64 consecutive misses, samples 1-in-8 pages and snaps back to 100% on any hit).
+3. **Tier 1 — `EntropyGate` (256B probe)**: 4 × 64-byte stripe presence bitmap (`>= 150` distinct bytes → instant raw bypass, early-exit after stripe 2).
    - Measured ROC knee on real 48 MiB corpus (`libc.so.6`, `python3`, PDF, JSON, pointer tables): **99.2%** true bypass, **0.02%** false bypass.
-4. **Tier 2 — `BaseZero` (2-bit BDI + Zero + `int16` delta)**: silicon-friendly, zero hash tables.
+4. **Tier 2 — `BaseZero` (2-bit BDI + Zero + `int16` delta)**: silicon-friendly, zero hash tables, gated by a 64B `looks_sparse_or_ptr` probe (`<= 55%` acceptance cap in userspace, `<= 50%` in kernel `hybmem_hybrid.c`).
    - Measured standalone: **2,080 MB/s** compress, **2,653 MB/s** decompress, **609 ns p50 / 2,131 ns p99**.
-5. **Tier 3 — `zstd (fast=2)`**: fallback only for genuinely dense, compressible pages.
+5. **Tier 3 — `zstd (fast=2)`**: fallback only for genuinely dense, compressible pages (`windowLog=12`, stripped 4 KB frame header).
 6. **Optional Zero-`malloc` Slab Arena (`--arena-mb`)**: pre-allocated 4-class free-list (`10%×512B, 15%×1024B, 15%×2048B, 60%×4096B`). Zero heap allocations in the hot path.
-7. **Optional Cold-SSD Spill Tier (`--spill-file --ram-budget-mb`)**: entropy-aware eviction (incompressible `RAW` pages spill first) into **256 KB sequential coalesced flushes** with **O(1) 4 KB slot free-list reclamation** (bounded disk usage).
+7. **Optional Cold-SSD Spill Tier (`--spill-file --ram-budget-mb`)**: entropy-aware eviction (incompressible `RAW` pages spill first) into **256 KB sequential coalesced flushes** with **O(1) 4 KB slot free-list reclamation** (bounded disk usage, coherent in-buffer reuse).
+8. **Optional Hot-4KB Clock Promotion Cache (`--hot-cache-mb`)**: O(1) **Clock (second-chance ref-bit)** cache with 2-read admission and immediate hole reuse (`~0.3–0.5 µs` hot reads, invalidated on write/free).
 
 ## Benchmark Results (48 MiB Real Mixed Corpus, Celeron N4020)
 
@@ -21,6 +22,8 @@ First-principles compressed memory pool (`libhybmem.a`), native Linux **NBD bloc
 | `zstd fast=2` (4 KB `zram`-style) | 1.72× | 231 MB/s | 15.3 µs | 3.08 µs | 24.8 µs |
 | **`HYBMEM` (in-RAM)** | **3.11×** | **413 MB/s (2.8×)** | **4.42 µs** | **1.31 µs (9.0×)** | **17.1 µs** |
 | **`HYBMEM` (12 MiB cap + 256 KB SSD spill)** | **4.42×** | **470 MB/s (3.2×)** | **2.67 µs** | **1.62 µs** | **18.4 µs** |
+
+*Note:* Ratios in the early `bench_vs_zram` table above are **payload-only** (`logical / stored_bytes`, omitting ~1.11–1.41 MiB of metadata); the `4.42×` spill row reflects **RAM-only** footprint (spilled cold pages live on SSD). `bench_vs_zram.c` also includes repeated/duplicate slices (`6%` identical `0x42`, `8%` zero, wrapped binaries) which inflate dedup relative to raw `zstd`. See `total_ram_ratio` in `test_hybmem` and the 31-file Canterbury/Large/Calgary tables below for non-duplicated honest totals.
 
 **Verified live on Linux `ext4 → /dev/nbd0 → hybmem-nbd`:**
 - `144.4 MiB → 60.14 MiB` (**2.40×** effective ratio, `71.5 MiB` RSS, `0.1%` CPU), `sha256sum` exact match across two copies of a 56 MB PDF + `libc.so.6` + `python3`.
@@ -36,14 +39,14 @@ make clean && make all test
 
 ### Stage 1: Unprivileged Self-Test (Always First)
 ```bash
-./test_hybmem           # 8,192 pages, dedup isolation, 25k churn, spill reclamation, zero-malloc arena
+./test_hybmem           # 8,192 pages, dedup isolation, 25k churn, coalesce regression, spill reclamation, zero-malloc arena, Clock hot cache
 ./hybmem-nbd --selftest # NBD wire protocol: WRITE/READ/RMW/FLUSH/TRIM/DEDUP/DISC
 ```
 
 ### Stage 2: Live `/dev/nbd0` Filesystem on Your Laptop (Zero Kernel-Panic Risk)
 ```bash
 sudo modprobe nbd
-sudo ./hybmem-nbd --dev /dev/nbd0 --size-mb 512 --arena-mb 128 --spill-file /var/tmp/hybmem.spill --ram-budget-mb 64
+sudo ./hybmem-nbd --dev /dev/nbd0 --size-mb 512 --arena-mb 128 --hot-cache-mb 16 --spill-file /var/tmp/hybmem.spill --ram-budget-mb 64
 ```
 In Terminal 2:
 ```bash
@@ -93,6 +96,8 @@ Apples-to-apples, warmup included, identical pre-generated index sequences, full
 
 *Trade-off:* on a 100% cold uniform-random miss (zero locality), 16 KB `zstd 1` takes `44.5–56.0 µs` p50 vs `7.4–11.0 µs` for 4 KB `zstd -2`.
 
+*Note:* `v1.1` (`bench_hybmem_v11.c`) prototyped this tier as a **FIFO ring cache (2-read admission)**. **`v2.1`** upgrades the integrated `libhybmem.a` tier (`hybmem_enable_hot_cache` / `--hot-cache-mb`) to a true **Clock (second-chance ref-bit) cache with O(1) immediate hole reuse** and full honest `metadata_bytes` / `total_ram_ratio` reporting.
+
 ## License
 - Userspace library, NBD daemon, and benchmarks: **MIT** (`LICENSE`)
-- Kernel module (`kmodule/hybmem_comp.c`): **GPL-2.0**
+- Kernel modules (`kmodule/*.c`): **GPL-2.0**

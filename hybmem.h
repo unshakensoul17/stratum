@@ -80,8 +80,8 @@ int hybmem_enable_spill(hybmem_pool_t *pool, const char *spill_path, size_t ram_
  * Once enabled, hybmem_put_page/get_page/free_page perform ZERO heap allocations! */
 int hybmem_enable_arena(hybmem_pool_t *pool, size_t arena_bytes);
 
-/* Optional: enable bounded Hot-4KB raw LRU promotion tier (O(1) eviction,
- * promotes pages on 2nd read for ~0.3-0.5us hot reads; invalidated on write/free). */
+/* Optional: enable bounded Hot-4KB Clock (second-chance) promotion tier with
+ * O(1) hole reuse (promotes on 2nd read for ~0.3-0.5us hot reads; invalidated on write/free). */
 int hybmem_enable_hot_cache(hybmem_pool_t *pool, size_t max_hot_pages);
 
 /* Populate summary statistics. */
