@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [ master, main ]
+  pull_request:
+    branches: [ master, main ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential libzstd-dev zlib1g-dev
+
+      - name: Build and run all self-tests
+        run: make clean all test
+
+      - name: Run ASan + UBSan memory-safety checks
+        run: |
+          gcc -O2 -g -fsanitize=address,undefined hybmem.c test_hybmem.c -lzstd -lpthread -o test_hybmem_asan
+          ./test_hybmem_asan
+          rm -f test_hybmem_asan
+
+      - name: Run eviction policy shootout
+        run: |
+          gcc -O3 -Wall -Wextra bench_eviction.c -o bench_eviction
+          ./bench_eviction
+          rm -f bench_eviction

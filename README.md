@@ -1,18 +1,21 @@
-# memlab / hybmem — Hybrid Entropy-Aware Compressed Memory Engine (v5.0)
+# memlab / hybmem — Hybrid Entropy-Aware Compressed Memory Engine (v7.0)
 
-First-principles compressed memory pool (`libhybmem.a`), native Linux **NBD block device** (`hybmem-nbd`), and **Linux 7.0 `scomp_alg` kernel modules** (`kmodule/hybmem_comp.ko`, `kmodule/hybmem_hybrid.ko`, `kmodule/hybmem_lzav.ko`) — designed and benchmarked on low-power hardware (**Intel Celeron N4020 @ 1.10 GHz + Micron 1300 SATA SSD**).
+First-principles compressed memory pool (`libhybmem.a`), zero-dependency Linux **`ublk` (`io_uring`)** and **`NBD`** block devices (`hybmem-ublk`, `hybmem-nbd`), and **Linux 7.0 `scomp_alg` kernel modules** (`kmodule/hybmem_comp.ko`, `kmodule/hybmem_hybrid.ko`, `kmodule/hybmem_lzav.ko`) — designed and benchmarked on low-power hardware (**Intel Celeron N4020 @ 1.10 GHz + Micron 1300 SATA SSD**).
+
+> 📄 **Full technical report:** [docs/hybmem_whitepaper_v7.pdf](docs/hybmem_whitepaper_v7.pdf) (architecture, verified benchmarks, charts, bug postmortems, and honest limitations).
 
 ## Architecture (Per 4 KB Page)
 1. **Tier 0a — Zero Page**: `0` bytes stored.
-2. **Tier 0b — Adaptive Refcounted Same-Page Dedup**: `0` extra bytes stored (auto tombstone compaction via `dedup_rehash`; after 64 consecutive misses, samples 1-in-8 pages and snaps back to 100% on any hit).
+2. **Tier 0b — Exact SSE4.2 CRC32C Same-Page Dedup**: `0` extra bytes stored (hardware CRC32C + full 4 KB `memcmp` verification + automatic tombstone compaction via `dedup_rehash`).
 3. **Tier 1 — `EntropyGate` (256B probe)**: 4 × 64-byte stripe presence bitmap (`>= 150` distinct bytes → instant raw bypass, early-exit after stripe 2).
    - Measured ROC knee on real 48 MiB corpus (`libc.so.6`, `python3`, PDF, JSON, pointer tables): **99.2%** true bypass, **0.02%** false bypass.
 4. **Tier 2 — `BaseZero` (2-bit BDI + Zero + `int16` delta)**: silicon-friendly, zero hash tables, gated by a 64B `looks_sparse_or_ptr` probe (`<= 55%` acceptance cap in userspace, `<= 50%` in kernel `hybmem_hybrid.c`).
    - Measured standalone: **2,080 MB/s** compress, **2,653 MB/s** decompress, **609 ns p50 / 2,131 ns p99**.
-5. **Tier 3 — `zstd (fast=2)`**: fallback only for genuinely dense, compressible pages (`windowLog=12`, stripped 4 KB frame header).
+5. **Tier 3 — Zero-`malloc` `LZAV 7.2` (default) or `zstd -2` (selectable)**: reusable 64-byte-aligned `lzav_ht[65536]` hash table (`--codec lzav|zstd`).
 6. **Optional Zero-`malloc` Slab Arena (`--arena-mb`)**: pre-allocated 4-class free-list (`10%×512B, 15%×1024B, 15%×2048B, 60%×4096B`). Zero heap allocations in the hot path.
 7. **Optional Cold-SSD Spill Tier (`--spill-file --ram-budget-mb`)**: entropy-aware eviction (incompressible `RAW` pages spill first) into **256 KB sequential coalesced flushes** with **O(1) 4 KB slot free-list reclamation** (bounded disk usage, coherent in-buffer reuse).
-8. **Optional Hot-4KB Clock Promotion Cache (`--hot-cache-mb`)**: O(1) **Clock (second-chance ref-bit)** cache with 2-read admission and immediate hole reuse (`~0.3–0.5 µs` hot reads, invalidated on write/free).
+8. **Optional Hot-4KB `SIEVE` Promotion Cache (`--hot-cache-mb`)**: O(1) **NSDI'24 `SIEVE` quick-demotion** cache with 2-read admission, visited ref-bit, and immediate hole reuse (`~0.3–0.5 µs` hot reads, invalidated on write/free).
+9. **Multi-Core Sharded Pools (`--shards <N>`)**: cache-line-aligned per-shard mutexes with bijective XOR mapping (`(page_id ^ (page_id / num_shards)) & mask`).
 
 ## Benchmark Results (48 MiB Real Mixed Corpus, Celeron N4020)
 
@@ -43,7 +46,20 @@ make clean && make all test
 ./hybmem-nbd --selftest # NBD wire protocol: WRITE/READ/RMW/FLUSH/TRIM/DEDUP/DISC
 ```
 
-### Stage 2: Live `/dev/nbd0` Filesystem on Your Laptop (Zero Kernel-Panic Risk)
+### Stage 2: Live `/dev/ublkb1` (Recommended, `io_uring`) or `/dev/nbd0` Filesystem
+```bash
+# Quick automated live ublk dedup + SHA-256 test (uses DEV_ID=1):
+DEV_ID=1 ./vm/test_ublk_dedup.sh
+
+# Or run hybmem-ublk manually (zero liburing/libublksrv dependency):
+sudo modprobe ublk_drv
+sudo ./hybmem-ublk --dev-id 1 --size-mb 512 --shards 1 --arena-mb 128 --hot-cache-mb 16 --mlock
+```
+**Verified live on Linux 7.0 `ext4 → /dev/ublkb1 → hybmem-ublk` (`r1.pdf` + `r2.pdf`, 56 MB each):**
+- **`110.7 MiB → 54.54 MiB`** payload (`2.03×` payload / `1.35×` honest total including 16 MiB `SIEVE` cache + metadata)
+- **`dedup = 14,135` pages** (~55.2 MiB saved), **`avg_put = 2,511 ns/pg` (`1.63 GB/s`)**, **`avg_get = 1,087 ns/pg` (`3.77 GB/s`)**, exact SHA-256 match across all 3 files.
+
+**Legacy NBD option (`/dev/nbd0`):**
 ```bash
 sudo modprobe nbd
 sudo ./hybmem-nbd --dev /dev/nbd0 --size-mb 512 --arena-mb 128 --hot-cache-mb 16 --spill-file /var/tmp/hybmem.spill --ram-budget-mb 64
@@ -110,15 +126,25 @@ Apples-to-apples, warmup included, identical pre-generated index sequences, full
 - `80/20 hot/cold`: `FIFO 58.3%` | `Clock 65.0%` | **`SIEVE 81.1%`** | `S3-FIFO 81.0%`
 - `70% scan + 30% hot`: `FIFO 10.5%` | `Clock 11.2%` | **`SIEVE 29.7%`** | `S3-FIFO 29.7%`
 
-## v5.0 Real-Corpus Linux 7.0 KVM Shootout (1,564 × 4 KB: `libc`, `python3`, `pdf`, `json`)
+## v5.0 / v7.0 Real-Corpus Linux 7.0 KVM Shootout (`hard_test_vm.sh`, 1,564 × 4 KB)
 
 | Kernel Module (`crypto_acomp`) | Ratio | Avg Compress | Avg Decompress |
 |---|---:|---:|---:|
-| **`hybmem_lzav.ko` (16 KB L1D ctx, zero stack warn)** | 1.19× | 28,358 ns/pg | **`2,681 ns/pg`** *(beats `lz4` & `zstd`)* |
-| **`hybmem_hybrid.ko` (EG+BZ+LZ4)** | **1.22×** | 13,500 ns/pg | **2,811 ns/pg** |
-| **`hybmem_comp.ko` (`hybmem_bz` only)** | 1.01× | **4,198 ns/pg** | **2,435 ns/pg** |
-| Linux built-in `lz4` | **1.22×** | **11,930 ns/pg** | 2,744 ns/pg |
-| Linux built-in `zstd` | **1.53×** | 109,971 ns/pg | 25,335 ns/pg |
+| **`hybmem_lzav.ko` (16 KB L1D ctx, zero stack warn)** | 1.19× | 26,612 ns/pg | **`2,727 ns/pg`** *(beats `lz4` & `zstd`)* |
+| **`hybmem_hybrid.ko` (EG+BZ+LZ4)** | **1.22×** | 13,419 ns/pg | **`2,762 ns/pg`** *(beats `lz4` D & `zstd`)* |
+| **`hybmem_comp.ko` (`hybmem_bz` only)** | 1.01× | **4,300 ns/pg** | **`2,272 ns/pg`** |
+| Linux built-in `lz4` | **1.22×** | **11,962 ns/pg** | 2,779 ns/pg |
+| Linux built-in `zstd` | **1.53×** | 108,885 ns/pg | 24,642 ns/pg |
+
+> **Stock `zram.ko` finding (`vm/test_zram_kvm.sh`):** Both `hybmem_lzav` and `hybmem_hybrid` register cleanly in `/proc/crypto` (`selftest: passed`), *but* stock Linux 7.0 `zram.ko` uses a hardcoded backend list (`[lzo-rle] lzo lz4 lz4hc zstd deflate 842`) and returns `EINVAL` on arbitrary `/proc/crypto` names written to `/sys/block/zram0/comp_algorithm`.
+
+## End-to-End Automated Verification
+```bash
+./vm/hard_test_vm.sh   # Clean build + tests + ASan/UBSan + 31-file corpora + eviction + KVM shootout (38s, ALL PASSED)
+```
+
+## Contributing
+See [CONTRIBUTING.md](CONTRIBUTING.md). All claims must include honest metadata accounting (`total_ram_ratio`), full byte-for-byte verification, and reproducible commands.
 
 ## License
 - Userspace library, NBD daemon, and benchmarks: **MIT** (`LICENSE`)
