@@ -15,6 +15,7 @@ done
 
 cp "$KO" "$ROOT/hybmem_comp.ko"
 cp "$VMDIR/../kmodule/hybmem_hybrid.ko" "$ROOT/hybmem_hybrid.ko"
+cp "$VMDIR/../kmodule/hybmem_lzav.ko" "$ROOT/hybmem_lzav.ko"
 cp "$VMDIR/../kmodule/hybmem_kbench.ko" "$ROOT/hybmem_kbench.ko"
 KVER="$(uname -r)"
 unzstd -q -f "/lib/modules/$KVER/kernel/lib/lz4/lz4_compress.ko.zst" -o "$ROOT/lz4_compress.ko"
@@ -39,8 +40,9 @@ insmod /lz4.ko
 insmod /zstd.ko
 insmod /hybmem_comp.ko
 insmod /hybmem_hybrid.ko
+insmod /hybmem_lzav.ko
 if [ $? -ne 0 ]; then
-    echo "FAIL: insmod hybmem_hybrid.ko failed"
+    echo "FAIL: insmod hybmem_lzav.ko failed"
     dmesg | tail -n 20
     poweroff -f
 fi
@@ -49,6 +51,7 @@ insmod /hybmem_kbench.ko
 dmesg | grep hybmem_kbench
 
 rmmod hybmem_kbench
+rmmod hybmem_lzav
 rmmod hybmem_hybrid
 rmmod hybmem_comp
 rmmod zstd

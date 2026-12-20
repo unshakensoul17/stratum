@@ -182,11 +182,11 @@ static int bench_one_algo(const char *algo, u8 *dst, u8 *chk)
 
 static int __init hybmem_kbench_init(void)
 {
-	static const char *const algos[4] = { "hybmem_hybrid", "hybmem_bz", "lz4", "zstd" };
+	static const char *const algos[5] = { "hybmem_lzav", "hybmem_hybrid", "hybmem_bz", "lz4", "zstd" };
 	u8 *dst, *chk;
 	int i, loaded = 0;
 
-	dst = kmalloc(KB_PAGE_SIZE + 512, GFP_KERNEL);
+	dst = kmalloc(KB_PAGE_SIZE + 1024, GFP_KERNEL);
 	chk = kmalloc(KB_PAGE_SIZE, GFP_KERNEL);
 	if (!dst || !chk) {
 		kfree(chk);
@@ -202,7 +202,7 @@ static int __init hybmem_kbench_init(void)
 	}
 
 	pr_info("hybmem_kbench: === REAL-CORPUS LINUX 7.0 SHOOTOUT (%d files loaded) ===\n", loaded);
-	for (i = 0; i < 4; i++)
+	for (i = 0; i < 5; i++)
 		bench_one_algo(algos[i], dst, chk);
 	pr_info("hybmem_kbench: === REAL-CORPUS SHOOTOUT COMPLETE ===\n");
 
