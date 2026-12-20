@@ -4,25 +4,32 @@ LDFLAGS := -lzstd -lpthread
 
 .PHONY: all test clean
 
-all: libhybmem.a test_hybmem hybmem-nbd bench_vs_zram
+all: libhybmem.a test_hybmem test_sharded hybmem-nbd bench_vs_zram
 
 hybmem.o: hybmem.c hybmem.h
 	$(CC) $(CFLAGS) -c hybmem.c -o hybmem.o
 
-libhybmem.a: hybmem.o
-	ar rcs libhybmem.a hybmem.o
+hybmem_sharded.o: hybmem_sharded.c hybmem_sharded.h hybmem.h
+	$(CC) $(CFLAGS) -c hybmem_sharded.c -o hybmem_sharded.o
+
+libhybmem.a: hybmem.o hybmem_sharded.o
+	ar rcs libhybmem.a hybmem.o hybmem_sharded.o
 
 test_hybmem: test_hybmem.c libhybmem.a hybmem.h
-	$(CC) $(CFLAGS) test_hybmem.c libhybmem.a -lzstd -o test_hybmem
+	$(CC) $(CFLAGS) test_hybmem.c libhybmem.a -lzstd -lpthread -o test_hybmem
+
+test_sharded: test_sharded.c libhybmem.a hybmem_sharded.h hybmem.h
+	$(CC) $(CFLAGS) test_sharded.c libhybmem.a -lzstd -lpthread -o test_sharded
 
 hybmem-nbd: hybmem_nbd.c libhybmem.a hybmem.h
 	$(CC) $(CFLAGS) hybmem_nbd.c libhybmem.a $(LDFLAGS) -o hybmem-nbd
 
 bench_vs_zram: bench_vs_zram.c libhybmem.a hybmem.h
-	$(CC) $(CFLAGS) bench_vs_zram.c libhybmem.a -lzstd -o bench_vs_zram
+	$(CC) $(CFLAGS) bench_vs_zram.c libhybmem.a -lzstd -lpthread -o bench_vs_zram
 
-test: test_hybmem hybmem-nbd
+test: test_hybmem test_sharded hybmem-nbd
 	./test_hybmem
+	./test_sharded
 	./hybmem-nbd --selftest
 
 clean:

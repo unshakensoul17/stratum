@@ -19,3 +19,6 @@ wordzero_exp
 round3
 zram_live_bench
 setup_sudoers.sh
+vm/vmlinuz
+vm/rootfs/
+vm/initramfs.cpio.gz
