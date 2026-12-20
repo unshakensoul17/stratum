@@ -19,6 +19,7 @@ int hybmem_shard_enable_arena(hybmem_shard_pool_t *sp, size_t total_arena_bytes)
 
 int  hybmem_shard_put_page(hybmem_shard_pool_t *sp, size_t page_id, const uint8_t *src4k);
 int  hybmem_shard_get_page(hybmem_shard_pool_t *sp, size_t page_id, uint8_t *dst4k);
+int  hybmem_shard_read_page(hybmem_shard_pool_t *sp, size_t page_id, uint8_t *dst4k);
 int  hybmem_shard_free_page(hybmem_shard_pool_t *sp, size_t page_id);
 void hybmem_shard_get_stats(const hybmem_shard_pool_t *sp, hybmem_stats_t *out);
 

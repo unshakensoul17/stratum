@@ -32,3 +32,9 @@ vm/initramfs.cpio.gz
 vm/initramfs_zram.cpio.gz
 vm/hard_test_report.log
 corpus/
+
+/test_sharded
+/test_faults
+/research/page_bench
+/research/gate_roc
+/research-results/

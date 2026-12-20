@@ -147,7 +147,10 @@ int main(void) {
     hybmem_destroy(pool);
 
     /* ---------- Cold-SSD Spill Tier Verification (2 MiB RAM budget for 32 MiB!) ---------- */
-    const char *spill_path = "/home/unshakensoul/memlab/test_spill.bin";
+    char spill_path[] = "/tmp/stratum-spill-XXXXXX";
+    int spill_fd = mkstemp(spill_path);
+    assert(spill_fd >= 0);
+    close(spill_fd);
     pool = hybmem_create(NPAGES);
     assert(pool != NULL);
     assert(hybmem_enable_spill(pool, spill_path, 2 * 1024 * 1024) == 0);
@@ -175,7 +178,10 @@ int main(void) {
 
     /* Regression test: reuse an unflushed spill slot inside coalesce_buf! */
     {
-        const char *rpath = "/home/unshakensoul/memlab/test_coalesce_reg.bin";
+        char rpath[] = "/tmp/stratum-coalesce-XXXXXX";
+        int reg_fd = mkstemp(rpath);
+        assert(reg_fd >= 0);
+        close(reg_fd);
         hybmem_pool_t *rp = hybmem_create(64);
         assert(rp != NULL);
         assert(hybmem_enable_spill(rp, rpath, 4096) == 0); /* tiny 4KB cap -> immediate spill */

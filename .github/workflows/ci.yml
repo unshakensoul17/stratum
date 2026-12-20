@@ -8,24 +8,46 @@ on:
 
 jobs:
   build-and-test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
       - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y build-essential libzstd-dev zlib1g-dev
+        run: sudo apt-get update && sudo apt-get install -y build-essential libzstd-dev zlib1g-dev liblz4-dev
 
       - name: Build and run all self-tests
         run: make clean all test
 
-      - name: Run ASan + UBSan memory-safety checks
+      - name: Smoke-test the research artifact
         run: |
-          gcc -O2 -g -fsanitize=address,undefined hybmem.c test_hybmem.c -lzstd -lpthread -o test_hybmem_asan
-          ./test_hybmem_asan
-          rm -f test_hybmem_asan
+          make research
+          STRATUM_TRIALS=1 research/run.sh research-results
+          test "$(wc -l < research-results/pages.csv)" -eq 49
+
+      - name: Preserve research smoke output
+        uses: actions/upload-artifact@v4
+        with:
+          name: userspace-research-smoke
+          path: research-results/
 
       - name: Run eviction policy shootout
         run: |
           gcc -O3 -Wall -Wextra bench_eviction.c -o bench_eviction
           ./bench_eviction
           rm -f bench_eviction
+
+
+  sanitizers:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential libzstd-dev
+
+      - name: Build and run the userspace test suite with ASan and UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          make test CFLAGS="-O1 -g -Wall -Wextra -fno-omit-frame-pointer -fno-sanitize-recover=all -fsanitize=address,undefined -no-pie"
