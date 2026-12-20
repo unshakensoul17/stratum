@@ -29,4 +29,5 @@ setup_sudoers.sh
 vm/vmlinuz
 vm/rootfs/
 vm/initramfs.cpio.gz
+vm/hard_test_report.log
 corpus/
