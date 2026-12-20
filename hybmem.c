@@ -208,6 +208,7 @@ struct hybmem_pool {
     ZSTD_DCtx  *dctx;
     uint8_t     scratch[HYBMEM_PAGE_SIZE + 1024];
     uint8_t     verify_buf[HYBMEM_PAGE_SIZE];
+    _Alignas(64) uint8_t lzav_ht[65536]; /* reusable zero-malloc LZAV hash table */
 
     /* Optional Cold-SSD Spill Tier (fixed 4KB slots with O(1) free-list + 256KB coalesce) */
     int         spill_fd;
@@ -789,11 +790,11 @@ int hybmem_put_page(hybmem_pool_t *pool, size_t page_id, const uint8_t *src4k) {
             payload_sz = bz_sz;
             pool->stats.count_basezero++;
         } else if (pool->codec == HYBMEM_CODEC_LZAV) {
-            /* Tier 3 (default): LZAV 7.2 (2.0-2.6x faster decode than zstd -2!) */
+            /* Tier 3 (default): zero-malloc LZAV 7.2 via reusable pool->lzav_ht (L1/L2 hot!) */
             int bound = lzav_compress_bound(HYBMEM_PAGE_SIZE);
-            int lsz = lzav_compress_default(src4k, pool->scratch,
-                                            HYBMEM_PAGE_SIZE,
-                                            bound <= (int)sizeof(pool->scratch) ? bound : (int)sizeof(pool->scratch));
+            int dmax = bound <= (int)sizeof(pool->scratch) ? bound : (int)sizeof(pool->scratch);
+            int lsz = lzav_compress(src4k, pool->scratch, HYBMEM_PAGE_SIZE, dmax,
+                                    pool->lzav_ht, (int)sizeof(pool->lzav_ht), 6);
             if (lsz > 0 && lsz < HYBMEM_PAGE_SIZE) {
                 mode = HYBMEM_MODE_LZAV;
                 payload = pool->scratch;
