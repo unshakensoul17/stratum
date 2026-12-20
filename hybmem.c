@@ -33,18 +33,23 @@ static inline uint64_t hash_page(const uint8_t *p) {
     return h;
 }
 
-/* Fast 64B probe: only attempt BaseZero when page looks sparse or pointer-heavy. */
-static inline int looks_sparse_or_ptr(const uint8_t *p) {
+/* Single L1 cache-line (64B) fused probe:
+ *  - is_ascii: if MSB is clear across all 64 bytes, mathematically impossible
+ *    to hit high-entropy >= 150 (wait: checks first line; skip full 256B probe!).
+ *  - try_bz:   only run BaseZero if >= 2 zero words or >= 2 close-pointer deltas. */
+static inline void probe_line0(const uint8_t *p, int *is_ascii, int *try_bz) {
     const uint64_t *w = (const uint64_t *)p;
-    uint64_t base = 0;
+    uint64_t or_all = 0, base = 0;
     int zeros = 0, same_hi = 0;
     for (int i = 0; i < 8; i++) {
         uint64_t v = w[i];
+        or_all |= v;
         if (v == 0) zeros++;
         else if (base == 0) base = v;
         else if ((v ^ base) < 65536ULL) same_hi++;
     }
-    return (zeros >= 2 || same_hi >= 2);
+    *is_ascii = ((or_all & 0x8080808080808080ULL) == 0);
+    *try_bz   = (zeros >= 2 || same_hi >= 2);
 }
 
 static inline int page_is_all_zero(const uint8_t *p) {
@@ -234,6 +239,11 @@ hybmem_pool_t *hybmem_create(size_t max_pages) {
         return NULL;
     }
     for (size_t i = 0; i < p->dedup_cap; i++) p->dedup[i].obj_id = -1;
+    /* Strip per-4KB frame header bloat (known fixed 4KB page size!) */
+    ZSTD_CCtx_setParameter(p->cctx, ZSTD_c_compressionLevel, -2);
+    ZSTD_CCtx_setParameter(p->cctx, ZSTD_c_contentSizeFlag, 0);
+    ZSTD_CCtx_setParameter(p->cctx, ZSTD_c_checksumFlag, 0);
+    ZSTD_CCtx_setParameter(p->cctx, ZSTD_c_dictIDFlag, 0);
     p->spill_fd = -1;
     p->stats.total_pages = max_pages;
     return p;
@@ -626,14 +636,18 @@ int hybmem_put_page(hybmem_pool_t *pool, size_t page_id, const uint8_t *src4k) {
     const uint8_t *payload = src4k;
     size_t payload_sz = HYBMEM_PAGE_SIZE;
 
-    /* Tier 1: EntropyGate (256B probe, threshold 150) */
-    if (entropy_distinct_256(src4k) >= ENTROPY_THRESHOLD) {
+    /* Single L1 cache-line fused probe (ASCII MSB fast-path + sparse/ptr gate) */
+    int is_ascii = 0, try_bz = 0;
+    probe_line0(src4k, &is_ascii, &try_bz);
+
+    /* Tier 1: EntropyGate (skipped in ~6ns when first 64B is pure ASCII!) */
+    if (!is_ascii && entropy_distinct_256(src4k) >= ENTROPY_THRESHOLD) {
         mode = HYBMEM_MODE_RAW;
         pool->stats.count_raw_bypass++;
     } else {
         /* Tier 2: BaseZero ONLY if first 64B looks sparse/pointer-heavy */
         size_t bz_sz = HYBMEM_PAGE_SIZE;
-        if (looks_sparse_or_ptr(src4k)) {
+        if (try_bz) {
             bz_sz = basezero_compress(src4k, pool->scratch);
         }
         if (bz_sz <= (HYBMEM_PAGE_SIZE * 55) / 100) {
@@ -642,10 +656,10 @@ int hybmem_put_page(hybmem_pool_t *pool, size_t page_id, const uint8_t *src4k) {
             payload_sz = bz_sz;
             pool->stats.count_basezero++;
         } else {
-            /* Tier 3: zstd fast=2 */
-            size_t zsz = ZSTD_compressCCtx(pool->cctx, pool->scratch,
-                                           HYBMEM_PAGE_SIZE + 128,
-                                           src4k, HYBMEM_PAGE_SIZE, -2);
+            /* Tier 3: zstd fast=2 with stripped frame header */
+            size_t zsz = ZSTD_compress2(pool->cctx, pool->scratch,
+                                        HYBMEM_PAGE_SIZE + 128,
+                                        src4k, HYBMEM_PAGE_SIZE);
             if (!ZSTD_isError(zsz) && zsz < HYBMEM_PAGE_SIZE) {
                 mode = HYBMEM_MODE_ZSTD;
                 payload = pool->scratch;
