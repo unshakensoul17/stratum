@@ -1446,7 +1446,11 @@ LZAV_INLINE_F int lzav_compress( const void* const src, void* const dst,
 		return( lzav_write_short_4( op, src, srclen ));
 	}
 
+#ifdef __KERNEL__
+	uint32_t stack_buf[ 4 ]; // Kernel: always supply extbuf, never blow 8KB stack!
+#else
 	uint32_t stack_buf[ 2048 ]; // On-stack hash table.
+#endif
 	uint32_t* alloc_buf = LZAV_NULL; // Hash table allocated on the heap.
 
 	uint8_t* ht = (uint8_t*) stack_buf; // The actual hash table pointer.

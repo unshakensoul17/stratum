@@ -1,6 +1,6 @@
-# memlab / hybmem — Hybrid Entropy-Aware Compressed Memory Engine (v2.1)
+# memlab / hybmem — Hybrid Entropy-Aware Compressed Memory Engine (v5.0)
 
-First-principles compressed memory pool (`libhybmem.a`), native Linux **NBD block device** (`hybmem-nbd`), and **Linux 7.0 `scomp_alg` kernel module prototypes** (`kmodule/hybmem_comp.ko`, `kmodule/hybmem_hybrid.ko`) — designed and benchmarked on low-power hardware (**Intel Celeron N4020 @ 1.10 GHz + Micron 1300 SATA SSD**).
+First-principles compressed memory pool (`libhybmem.a`), native Linux **NBD block device** (`hybmem-nbd`), and **Linux 7.0 `scomp_alg` kernel modules** (`kmodule/hybmem_comp.ko`, `kmodule/hybmem_hybrid.ko`, `kmodule/hybmem_lzav.ko`) — designed and benchmarked on low-power hardware (**Intel Celeron N4020 @ 1.10 GHz + Micron 1300 SATA SSD**).
 
 ## Architecture (Per 4 KB Page)
 1. **Tier 0a — Zero Page**: `0` bytes stored.
@@ -97,6 +97,28 @@ Apples-to-apples, warmup included, identical pre-generated index sequences, full
 *Trade-off:* on a 100% cold uniform-random miss (zero locality), 16 KB `zstd 1` takes `44.5–56.0 µs` p50 vs `7.4–11.0 µs` for 4 KB `zstd -2`.
 
 *Note:* `v1.1` (`bench_hybmem_v11.c`) prototyped this tier as a **FIFO ring cache (2-read admission)**. **`v2.1`** upgrades the integrated `libhybmem.a` tier (`hybmem_enable_hot_cache` / `--hot-cache-mb`) to a true **Clock (second-chance ref-bit) cache with O(1) immediate hole reuse** and full honest `metadata_bytes` / `total_ram_ratio` reporting.
+
+## v3.1 / v5.0: Zero-`malloc` `LZAV 7.2` + `SIEVE` Hot Cache (All 31 Classic Files)
+
+| Corpus (4 KB page-by-page) | `v3.1 HYBMEM` (`LZAV 7.2` default) | `zstd fast=2` | Gain |
+|---|---:|---:|---|
+| **Canterbury (10 files, 2.7 MiB)** | `1.85×` (**`206 / 1,268 MB/s`**) | `2.24×` (`153 / 447 MB/s`) | **`+35%` C, `2.84×` D** |
+| **Canterbury Large (3 files, 10.6 MiB)** | `1.47×` (**`141 / 1,014 MB/s`**) | `1.81×` (`108 / 310 MB/s`) | **`+31%` C, `3.27×` D** |
+| **Calgary (18 files, 3.1 MiB)** | `1.49×` (**`181 / 1,642 MB/s`**) | `1.64×` (`149 / 513 MB/s`) | **`+21%` C, `3.20×` D** |
+
+**Hot-cache eviction shootout (`bench_eviction.c`, 128 slots, 100k accesses):**
+- `80/20 hot/cold`: `FIFO 58.3%` | `Clock 65.0%` | **`SIEVE 81.1%`** | `S3-FIFO 81.0%`
+- `70% scan + 30% hot`: `FIFO 10.5%` | `Clock 11.2%` | **`SIEVE 29.7%`** | `S3-FIFO 29.7%`
+
+## v5.0 Real-Corpus Linux 7.0 KVM Shootout (1,564 × 4 KB: `libc`, `python3`, `pdf`, `json`)
+
+| Kernel Module (`crypto_acomp`) | Ratio | Avg Compress | Avg Decompress |
+|---|---:|---:|---:|
+| **`hybmem_lzav.ko` (16 KB L1D ctx, zero stack warn)** | 1.19× | 28,358 ns/pg | **`2,681 ns/pg`** *(beats `lz4` & `zstd`)* |
+| **`hybmem_hybrid.ko` (EG+BZ+LZ4)** | **1.22×** | 13,500 ns/pg | **2,811 ns/pg** |
+| **`hybmem_comp.ko` (`hybmem_bz` only)** | 1.01× | **4,198 ns/pg** | **2,435 ns/pg** |
+| Linux built-in `lz4` | **1.22×** | **11,930 ns/pg** | 2,744 ns/pg |
+| Linux built-in `zstd` | **1.53×** | 109,971 ns/pg | 25,335 ns/pg |
 
 ## License
 - Userspace library, NBD daemon, and benchmarks: **MIT** (`LICENSE`)

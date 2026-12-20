@@ -19,6 +19,7 @@ bench_superpage
 bench_hybmem_v11
 bench_v12_shared
 bench_lzav
+bench_eviction
 memlab
 wordzero_exp
 round3

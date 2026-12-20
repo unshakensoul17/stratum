@@ -677,7 +677,7 @@ static void hot_promote(hybmem_pool_t *p, size_t page_id, const uint8_t *src4k) 
         }
     }
     p->hot_page_ids[slot] = page_id;
-    p->hot_ref[slot] = 1; /* grace period: survives first hand sweep */
+    p->hot_ref[slot] = 0; /* SIEVE (NSDI'24) quick demotion: only hits earn visited=1! */
     p->hot_slot_of[page_id] = (int32_t)slot;
     memcpy(p->hot_data + slot * HYBMEM_PAGE_SIZE, src4k, HYBMEM_PAGE_SIZE);
     p->stats.hot_promotions++;

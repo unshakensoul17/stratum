@@ -35,7 +35,7 @@
 #define HL_TAG_BASEZERO  0x01
 #define HL_TAG_LZAV      0x02
 #define HL_ENTROPY_THR   150
-#define HL_EXTBUF_SZ     65536
+#define HL_EXTBUF_SZ     16384 /* fits in 24KB L1D cache on Celeron N4020! */
 
 static inline int hl_entropy_distinct_256(const u8 *p)
 {
