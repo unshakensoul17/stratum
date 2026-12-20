@@ -127,6 +127,8 @@ for cmd in sh mount grep cat echo insmod rmmod lsmod poweroff sleep dmesg dd cmp
     ln -sf busybox "$ROOT/bin/$cmd"
 done
 
+KVER="$(uname -r)"
+unzstd -q -f "/lib/modules/$KVER/kernel/lib/lz4/lz4_compress.ko.zst" -o "$ROOT/lz4_compress.ko"
 cp "$VMDIR/../kmodule/hybmem_blk.ko" "$ROOT/hybmem_blk.ko"
 cp "$STRESS_BIN" "$ROOT/swap_stress"
 cp /usr/lib/x86_64-linux-gnu/libc.so.6 "$ROOT/test_data.bin"
@@ -137,8 +139,9 @@ mount -t proc none /proc
 mount -t sysfs none /sys
 mount -t devtmpfs none /dev 2>/dev/null || true
 
-echo "=== HYBMEM_BLK KVM TEST BOOTED ==="
-insmod /hybmem_blk.ko disksize_mb=512
+echo "=== HYBMEM_BLK v2 KVM TEST BOOTED ==="
+insmod /lz4_compress.ko
+insmod /hybmem_blk.ko disksize_mb=512 codec=lz4
 ls -l /dev/hybmem0
 
 echo "--- Test 1: Raw 4K block I/O integrity (libc.so.6, 1 MiB) ---"
@@ -160,7 +163,7 @@ cat /proc/swaps
 free -m
 
 echo "--- Test 3: Real anonymous-RAM swap-out/swap-in (280 MiB inside 320 MiB VM!) ---"
-( while true; do sleep 1; echo "[TICK] $(grep -E 'live_pages|orig_bytes|compr_bytes|zero_pages|bz_pages|lzav_pages|raw_pages|alloc_fails|read_reqs|write_reqs' /sys/kernel/hybmem/stats | tr '\n' ' ')"; done ) &
+( while true; do sleep 1; echo "[TICK] $(grep -E 'live_pages|orig_bytes|compr_bytes|alloc_bytes|ratio_x100|real_ratio_x100|bz_pages|lz4_pages|lzav_pages|raw_pages|alloc_fails|read_reqs|write_reqs' /sys/kernel/hybmem/stats | tr '\n' ' ')"; done ) &
 TICK_PID=$!
 /swap_stress 280
 RC=$?
