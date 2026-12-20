@@ -20,16 +20,31 @@ static inline uint64_t now_ns(void) {
 }
 
 static inline uint64_t hash_page(const uint8_t *p) {
+    /* Fast 32-word (256B strided) splitmix-style hash; full memcmp verifies hits. */
     const uint64_t *w = (const uint64_t *)p;
-    uint64_t h = 14695981039346656037ULL;
-    for (int i = 0; i < WORDS_PER_PAGE; i += 4) {
-        h ^= w[i] ^ (w[i + 1] << 7) ^ (w[i + 2] >> 3) ^ w[i + 3];
-        h *= 1099511628211ULL;
+    uint64_t h = 0x9e3779b97f4a7c15ULL;
+    for (int i = 0; i < WORDS_PER_PAGE; i += 16) {
+        h ^= w[i] ^ (w[i + 4] << 11) ^ (w[i + 8] >> 7) ^ w[i + 12];
+        h *= 0xbf58476d1ce4e5b9ULL;
     }
     h ^= h >> 30;
-    h *= 0xbf58476d1ce4e5b9ULL;
-    h ^= h >> 27;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
     return h;
+}
+
+/* Fast 64B probe: only attempt BaseZero when page looks sparse or pointer-heavy. */
+static inline int looks_sparse_or_ptr(const uint8_t *p) {
+    const uint64_t *w = (const uint64_t *)p;
+    uint64_t base = 0;
+    int zeros = 0, same_hi = 0;
+    for (int i = 0; i < 8; i++) {
+        uint64_t v = w[i];
+        if (v == 0) zeros++;
+        else if (base == 0) base = v;
+        else if ((v ^ base) < 65536ULL) same_hi++;
+    }
+    return (zeros >= 2 || same_hi >= 2);
 }
 
 static inline int page_is_all_zero(const uint8_t *p) {
@@ -162,6 +177,8 @@ struct hybmem_pool {
     dedup_ent_t *dedup;
     size_t       dedup_cap;
     size_t       dedup_tombstones;
+    uint32_t     dedup_miss_streak;
+    uint32_t     dedup_sample_ctr;
 
     ZSTD_CCtx  *cctx;
     ZSTD_DCtx  *dctx;
@@ -580,10 +597,14 @@ int hybmem_put_page(hybmem_pool_t *pool, size_t page_id, const uint8_t *src4k) {
         return 0;
     }
 
-    /* Tier 0b: Same-page deduplication (0 extra bytes) */
+    /* Tier 0b: Adaptive same-page deduplication
+     * When streaming unique data (64+ consecutive misses), sample 1-in-8 pages
+     * to avoid wasting hash/lookup cycles; snaps back to 100% on any hit! */
     uint64_t h = hash_page(src4k);
-    int32_t dup_id = dedup_lookup(pool, h, src4k);
+    int do_dedup = (pool->dedup_miss_streak < 64) || ((pool->dedup_sample_ctr++ & 7) == 0);
+    int32_t dup_id = do_dedup ? dedup_lookup(pool, h, src4k) : -1;
     if (dup_id >= 0) {
+        pool->dedup_miss_streak = 0;
         pool->objs[dup_id].refcount++;
         s->mode = HYBMEM_MODE_DEDUP;
         s->obj_id = dup_id;
@@ -593,6 +614,7 @@ int hybmem_put_page(hybmem_pool_t *pool, size_t page_id, const uint8_t *src4k) {
         pool->stats.puts++;
         return 0;
     }
+    if (do_dedup && pool->dedup_miss_streak < 64) pool->dedup_miss_streak++;
 
     /* Allocate object slot */
     int32_t obj_id;
@@ -609,8 +631,11 @@ int hybmem_put_page(hybmem_pool_t *pool, size_t page_id, const uint8_t *src4k) {
         mode = HYBMEM_MODE_RAW;
         pool->stats.count_raw_bypass++;
     } else {
-        /* Tier 2: BaseZero (accept if <= 55% of original 4KB) */
-        size_t bz_sz = basezero_compress(src4k, pool->scratch);
+        /* Tier 2: BaseZero ONLY if first 64B looks sparse/pointer-heavy */
+        size_t bz_sz = HYBMEM_PAGE_SIZE;
+        if (looks_sparse_or_ptr(src4k)) {
+            bz_sz = basezero_compress(src4k, pool->scratch);
+        }
         if (bz_sz <= (HYBMEM_PAGE_SIZE * 55) / 100) {
             mode = HYBMEM_MODE_BASEZERO;
             payload = pool->scratch;
