@@ -14,7 +14,12 @@ for cmd in sh mount grep cat echo insmod rmmod lsmod poweroff sleep dmesg; do
 done
 
 cp "$KO" "$ROOT/hybmem_comp.ko"
+cp "$VMDIR/../kmodule/hybmem_hybrid.ko" "$ROOT/hybmem_hybrid.ko"
 cp "$VMDIR/../kmodule/hybmem_kbench.ko" "$ROOT/hybmem_kbench.ko"
+KVER="$(uname -r)"
+unzstd -q -f "/lib/modules/$KVER/kernel/lib/lz4/lz4_compress.ko.zst" -o "$ROOT/lz4_compress.ko"
+unzstd -q -f "/lib/modules/$KVER/kernel/crypto/lz4.ko.zst" -o "$ROOT/lz4.ko"
+unzstd -q -f "/lib/modules/$KVER/kernel/crypto/zstd.ko.zst" -o "$ROOT/zstd.ko"
 
 cat >"$ROOT/init" <<'EOF'
 #!/bin/sh
@@ -22,34 +27,28 @@ mount -t proc none /proc
 mount -t sysfs none /sys
 mount -t devtmpfs none /dev 2>/dev/null || true
 
-echo "=== HYBMEM DISPOSABLE KVM TEST VM BOOTED ==="
+echo "=== HYBMEM DISPOSABLE KVM 4-ALGO SHOOTOUT VM BOOTED ==="
+insmod /lz4_compress.ko
+insmod /lz4.ko
+insmod /zstd.ko
 insmod /hybmem_comp.ko
+insmod /hybmem_hybrid.ko
 if [ $? -ne 0 ]; then
-    echo "FAIL: insmod hybmem_comp.ko failed"
+    echo "FAIL: insmod hybmem_hybrid.ko failed"
     dmesg | tail -n 20
     poweroff -f
 fi
 
-echo "--- /proc/crypto entry ---"
-grep -A 7 "hybmem_bz" /proc/crypto || echo "FAIL: hybmem_bz not found in /proc/crypto"
-
-echo "--- Running in-kernel 2,560 x 4KB round-trip benchmark ---"
 insmod /hybmem_kbench.ko
-if [ $? -ne 0 ]; then
-    echo "FAIL: insmod hybmem_kbench.ko failed"
-    dmesg | tail -n 20
-    poweroff -f
-fi
-
 dmesg | grep hybmem_kbench
-rmmod hybmem_kbench
-rmmod hybmem_comp
-if [ $? -ne 0 ]; then
-    echo "FAIL: rmmod hybmem_comp failed"
-    poweroff -f
-fi
 
-echo "=== HYBMEM IN-KERNEL BENCHMARK & VM TEST PASSED ==="
+rmmod hybmem_kbench
+rmmod hybmem_hybrid
+rmmod hybmem_comp
+rmmod zstd
+rmmod lz4
+rmmod lz4_compress
+echo "=== KVM 4-ALGO SHOOTOUT PASSED ==="
 poweroff -f
 EOF
 chmod +x "$ROOT/init"

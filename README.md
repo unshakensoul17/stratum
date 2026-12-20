@@ -68,6 +68,19 @@ grep hybmem_bz /proc/crypto
 sudo modprobe zram && echo hybmem_bz | sudo tee /sys/block/zram0/comp_algorithm
 ```
 
+## Linux 7.0 In-Kernel `crypto_acomp` Shootout (Hardware KVM, 2,560 × 4 KB per algo)
+
+Reproducible via `make -C kmodule && bash vm/build_initramfs.sh && ./vm/run_vm_test.sh`:
+
+| Algorithm | Overall Ratio | Avg Compress | Avg Decompress | `POINTER_TBL` | `HIGH_ENTROPY` |
+|---|---:|---:|---:|---:|---:|
+| **`hybmem_hybrid` (EG + BZ + LZ4)** | **3.67×** | **2,384 ns/pg (1.72 GB/s)** | **1,052 ns/pg (3.89 GB/s)** | **6.35× / 1,958 ns** | **944 ns** |
+| `hybmem_bz` (EG + BZ only) | 2.17× | 2,101 ns/pg (1.95 GB/s) | 1,362 ns/pg (3.01 GB/s) | 6.35× / 1,944 ns | 716 ns |
+| Linux built-in `lz4` | 3.47× | 3,761 ns/pg (1.09 GB/s) | 1,093 ns/pg (3.75 GB/s) | 3.28× / 7,067 ns | 2,887 ns |
+| Linux built-in `zstd` | 4.14× | 62,304 ns/pg (66 MB/s) | 10,075 ns/pg (407 MB/s) | 8.80× / 79,573 ns | 62,637 ns |
+
+**`hybmem_hybrid` beats Linux's built-in `lz4` on ratio (`3.67×` vs `3.47×`), compress speed (`1.58×` faster), decompress speed (`3.89 GB/s` vs `3.75 GB/s`), `POINTER_TBL` (`3.6×` faster, `1.94×` better ratio), and `HIGH_ENTROPY` (`3.1×` faster) — while being `26.1×` faster to compress and `9.6×` faster to decompress than `zstd`.**
+
 ## License
 - Userspace library, NBD daemon, and benchmarks: **MIT** (`LICENSE`)
 - Kernel module (`kmodule/hybmem_comp.c`): **GPL-2.0**
