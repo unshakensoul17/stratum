@@ -4,7 +4,7 @@ LDFLAGS := -lzstd -lpthread
 
 .PHONY: all test clean
 
-all: libhybmem.a test_hybmem test_sharded hybmem-nbd bench_vs_zram
+all: libhybmem.a test_hybmem test_sharded hybmem-nbd bench_vs_zram bench_silesia
 
 hybmem.o: hybmem.c hybmem.h
 	$(CC) $(CFLAGS) -c hybmem.c -o hybmem.o
