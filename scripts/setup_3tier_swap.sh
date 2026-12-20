@@ -109,7 +109,7 @@ case "$cmd" in
             exit 1
         fi
         # Tier 1: /dev/hybmem0 (2G, prio 110, discard)
-        if ! lsmod | grep -q '^hybmem_blk '; then
+        if [[ ! -d /sys/module/hybmem_blk ]]; then
             echo "hybmem0: loading $KO (disksize_mb=${HYBMEM_MB})..."
             insmod "$KO" "disksize_mb=${HYBMEM_MB}"
         fi
@@ -131,7 +131,8 @@ case "$cmd" in
             echo "hybmem0: disabling..."
             swapoff /dev/hybmem0
         fi
-        if lsmod | grep -q '^hybmem_blk '; then
+        if [[ -d /sys/module/hybmem_blk ]]; then
+            echo "hybmem0: unloading module..."
             rmmod hybmem_blk
         fi
         set_zram 4G lz4

@@ -38,8 +38,8 @@ DefaultDependencies=yes
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -c 'lsmod | grep -q "^hybmem_blk " || insmod ${KO} disksize_mb=${DISKSIZE_MB}; grep -qs "^/dev/hybmem0 " /proc/swaps || (mkswap /dev/hybmem0 >/dev/null && swapon -d -p 110 /dev/hybmem0)'
-ExecStop=/bin/sh -c 'grep -qs "^/dev/hybmem0 " /proc/swaps && swapoff /dev/hybmem0 || true; lsmod | grep -q "^hybmem_blk " && rmmod hybmem_blk || true'
+ExecStart=/bin/sh -c '[ -d /sys/module/hybmem_blk ] || insmod ${KO} disksize_mb=${DISKSIZE_MB}; grep -qs "^/dev/hybmem0 " /proc/swaps || (mkswap /dev/hybmem0 >/dev/null && swapon -d -p 110 /dev/hybmem0)'
+ExecStop=/bin/sh -c 'grep -qs "^/dev/hybmem0 " /proc/swaps && swapoff /dev/hybmem0 || true; [ -d /sys/module/hybmem_blk ] && rmmod hybmem_blk || true'
 SuccessExitStatus=0 1
 
 [Install]
