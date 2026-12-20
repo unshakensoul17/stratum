@@ -17,6 +17,7 @@ bench_vs_zram
 bench_silesia
 bench_superpage
 bench_hybmem_v11
+bench_v12_shared
 memlab
 wordzero_exp
 round3
