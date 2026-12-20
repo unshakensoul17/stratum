@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "hybmem.h"
+#include "lzav.h"
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
@@ -205,7 +206,7 @@ struct hybmem_pool {
 
     ZSTD_CCtx  *cctx;
     ZSTD_DCtx  *dctx;
-    uint8_t     scratch[HYBMEM_PAGE_SIZE + 512];
+    uint8_t     scratch[HYBMEM_PAGE_SIZE + 1024];
     uint8_t     verify_buf[HYBMEM_PAGE_SIZE];
 
     /* Optional Cold-SSD Spill Tier (fixed 4KB slots with O(1) free-list + 256KB coalesce) */
@@ -239,6 +240,8 @@ struct hybmem_pool {
     uint8_t    *hot_ref;       /* second-chance ref-bit per hot slot */
     uint32_t   *hot_free;      /* stack of invalidated slots for O(1) reuse */
     size_t      hot_free_top;
+
+    hybmem_codec_t codec;      /* HYBMEM_CODEC_LZAV (default) or HYBMEM_CODEC_ZSTD */
 
     hybmem_stats_t stats;
 };
@@ -276,6 +279,7 @@ hybmem_pool_t *hybmem_create(size_t max_pages) {
     ZSTD_CCtx_setParameter(p->cctx, ZSTD_c_checksumFlag, 0);
     ZSTD_CCtx_setParameter(p->cctx, ZSTD_c_dictIDFlag, 0);
     p->spill_fd = -1;
+    p->codec = HYBMEM_CODEC_LZAV;
     p->stats.total_pages = max_pages;
     return p;
 }
@@ -525,6 +529,9 @@ static int decode_obj(hybmem_pool_t *p, const hyb_obj_t *obj, uint8_t *dst4k) {
     } else if (obj->mode == HYBMEM_MODE_ZSTD) {
         size_t r = ZSTD_decompressDCtx(p->dctx, dst4k, HYBMEM_PAGE_SIZE, src, obj->size);
         return (ZSTD_isError(r) || r != HYBMEM_PAGE_SIZE) ? -1 : 0;
+    } else if (obj->mode == HYBMEM_MODE_LZAV) {
+        int r = lzav_decompress(src, dst4k, (int)obj->size, HYBMEM_PAGE_SIZE);
+        return (r == HYBMEM_PAGE_SIZE) ? 0 : -1;
     }
     return -1;
 }
@@ -619,6 +626,7 @@ static void release_slot(hybmem_pool_t *p, hyb_slot_t *s) {
         if (s->mode == HYBMEM_MODE_RAW) p->stats.count_raw_bypass--;
         else if (s->mode == HYBMEM_MODE_BASEZERO) p->stats.count_basezero--;
         else if (s->mode == HYBMEM_MODE_ZSTD) p->stats.count_zstd--;
+        else if (s->mode == HYBMEM_MODE_LZAV) p->stats.count_lzav--;
         if (--obj->refcount == 0) {
             dedup_remove(p, obj->hash, s->obj_id);
             if (obj->spilled) {
@@ -672,6 +680,12 @@ static void hot_promote(hybmem_pool_t *p, size_t page_id, const uint8_t *src4k) 
     p->hot_slot_of[page_id] = (int32_t)slot;
     memcpy(p->hot_data + slot * HYBMEM_PAGE_SIZE, src4k, HYBMEM_PAGE_SIZE);
     p->stats.hot_promotions++;
+}
+
+int hybmem_set_codec(hybmem_pool_t *pool, hybmem_codec_t codec) {
+    if (!pool || (codec != HYBMEM_CODEC_LZAV && codec != HYBMEM_CODEC_ZSTD)) return -1;
+    pool->codec = codec;
+    return 0;
 }
 
 int hybmem_enable_hot_cache(hybmem_pool_t *pool, size_t max_hot_pages) {
@@ -774,8 +788,23 @@ int hybmem_put_page(hybmem_pool_t *pool, size_t page_id, const uint8_t *src4k) {
             payload = pool->scratch;
             payload_sz = bz_sz;
             pool->stats.count_basezero++;
+        } else if (pool->codec == HYBMEM_CODEC_LZAV) {
+            /* Tier 3 (default): LZAV 7.2 (2.0-2.6x faster decode than zstd -2!) */
+            int bound = lzav_compress_bound(HYBMEM_PAGE_SIZE);
+            int lsz = lzav_compress_default(src4k, pool->scratch,
+                                            HYBMEM_PAGE_SIZE,
+                                            bound <= (int)sizeof(pool->scratch) ? bound : (int)sizeof(pool->scratch));
+            if (lsz > 0 && lsz < HYBMEM_PAGE_SIZE) {
+                mode = HYBMEM_MODE_LZAV;
+                payload = pool->scratch;
+                payload_sz = (size_t)lsz;
+                pool->stats.count_lzav++;
+            } else {
+                mode = HYBMEM_MODE_RAW;
+                pool->stats.count_raw_bypass++;
+            }
         } else {
-            /* Tier 3: zstd fast=2 with stripped frame header */
+            /* Tier 3 (opt-in): zstd fast=2 with stripped frame header */
             size_t zsz = ZSTD_compress2(pool->cctx, pool->scratch,
                                         HYBMEM_PAGE_SIZE + 128,
                                         src4k, HYBMEM_PAGE_SIZE);

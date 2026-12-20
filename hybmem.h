@@ -16,8 +16,14 @@ typedef enum {
     HYBMEM_MODE_DEDUP    = 2,
     HYBMEM_MODE_RAW      = 3,
     HYBMEM_MODE_BASEZERO = 4,
-    HYBMEM_MODE_ZSTD     = 5
+    HYBMEM_MODE_ZSTD     = 5,
+    HYBMEM_MODE_LZAV     = 6
 } hybmem_mode_t;
+
+typedef enum {
+    HYBMEM_CODEC_LZAV = 0, /* Default: 2.0-2.6x faster decode than zstd -2 */
+    HYBMEM_CODEC_ZSTD = 1  /* Optional: higher density via zstd -2 (windowLog=12) */
+} hybmem_codec_t;
 
 typedef struct {
     size_t   total_pages;
@@ -33,6 +39,7 @@ typedef struct {
     uint64_t count_raw_bypass;
     uint64_t count_basezero;
     uint64_t count_zstd;
+    uint64_t count_lzav;
     uint64_t count_spilled;
 
     uint64_t spill_bytes_written;
@@ -83,6 +90,9 @@ int hybmem_enable_arena(hybmem_pool_t *pool, size_t arena_bytes);
 /* Optional: enable bounded Hot-4KB Clock (second-chance) promotion tier with
  * O(1) hole reuse (promotes on 2nd read for ~0.3-0.5us hot reads; invalidated on write/free). */
 int hybmem_enable_hot_cache(hybmem_pool_t *pool, size_t max_hot_pages);
+
+/* Select Tier-3 fallback codec (HYBMEM_CODEC_LZAV default, or HYBMEM_CODEC_ZSTD). */
+int hybmem_set_codec(hybmem_pool_t *pool, hybmem_codec_t codec);
 
 /* Populate summary statistics. */
 void hybmem_get_stats(const hybmem_pool_t *pool, hybmem_stats_t *out);

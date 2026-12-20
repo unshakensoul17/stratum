@@ -91,7 +91,7 @@ static void print_stats(const hybmem_pool_t *pool, const char *label) {
     hybmem_get_stats(pool, &st);
     fprintf(stderr,
             "[hybmem-nbd %s] live=%zu/%zu (%.1f MiB -> %.2f MiB RAM, ratio=%.2fx, total=%.2fx) "
-            "zero=%llu dedup=%llu raw=%llu bz=%llu zstd=%llu spilled=%llu "
+            "zero=%llu dedup=%llu raw=%llu bz=%llu lzav=%llu zstd=%llu spilled=%llu "
             "(flushes=%llu wr=%.2fMiB rd=%.2fMiB) arena=%.2f/%.2fMiB hot=%llu/%llu avg_put=%.0fns avg_get=%.0fns\n",
             label, st.live_pages, st.total_pages,
             st.logical_bytes / 1048576.0, st.stored_bytes / 1048576.0,
@@ -100,6 +100,7 @@ static void print_stats(const hybmem_pool_t *pool, const char *label) {
             (unsigned long long)st.count_dedup,
             (unsigned long long)st.count_raw_bypass,
             (unsigned long long)st.count_basezero,
+            (unsigned long long)st.count_lzav,
             (unsigned long long)st.count_zstd,
             (unsigned long long)st.count_spilled,
             (unsigned long long)st.spill_flushes,
@@ -375,6 +376,7 @@ int main(int argc, char **argv) {
     size_t arena_mb = 0;
     size_t hot_cache_mb = 0;
     size_t size_mb = 512;
+    const char *codec_name = "lzav";
     int do_selftest = 0;
     int do_mlock = 0;
 
@@ -387,6 +389,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--ram-budget-mb") == 0 && i + 1 < argc) ram_budget_mb = (size_t)strtoull(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--arena-mb") == 0 && i + 1 < argc) arena_mb = (size_t)strtoull(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--hot-cache-mb") == 0 && i + 1 < argc) hot_cache_mb = (size_t)strtoull(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--codec") == 0 && i + 1 < argc) codec_name = argv[++i];
         else { usage(argv[0]); return 1; }
     }
 
@@ -411,6 +414,7 @@ int main(int argc, char **argv) {
     size_t num_pages = (size_t)(dev_bytes / HYBMEM_PAGE_SIZE);
     hybmem_pool_t *pool = hybmem_create(num_pages);
     if (!pool) { fprintf(stderr, "hybmem_create failed\n"); return 1; }
+    hybmem_set_codec(pool, strcmp(codec_name, "zstd") == 0 ? HYBMEM_CODEC_ZSTD : HYBMEM_CODEC_LZAV);
 
     if (arena_mb > 0) {
         if (hybmem_enable_arena(pool, arena_mb * 1024 * 1024) != 0) {

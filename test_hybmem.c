@@ -85,11 +85,12 @@ int main(void) {
     printf("Logical: %.2f MiB -> Stored: %.2f MiB payload (ratio=%.2fx) | +Meta: %.2f MiB (total_ram_ratio=%.2fx)\n",
            st.logical_bytes / 1048576.0, st.stored_bytes / 1048576.0, st.effective_ratio,
            st.metadata_bytes / 1048576.0, st.total_ram_ratio);
-    printf("Tiers: zero=%llu dedup=%llu raw_bypass=%llu basezero=%llu zstd=%llu\n",
+    printf("Tiers: zero=%llu dedup=%llu raw_bypass=%llu basezero=%llu lzav=%llu zstd=%llu\n",
            (unsigned long long)st.count_zero,
            (unsigned long long)st.count_dedup,
            (unsigned long long)st.count_raw_bypass,
            (unsigned long long)st.count_basezero,
+           (unsigned long long)st.count_lzav,
            (unsigned long long)st.count_zstd);
     printf("Avg PUT: %.0f ns/page (%.0f MB/s) | Avg GET: %.0f ns/page (%.0f MB/s)\n",
            (double)st.total_put_ns / st.puts,
