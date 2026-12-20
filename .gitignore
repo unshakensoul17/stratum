@@ -16,6 +16,7 @@ hybmem-nbd
 bench_vs_zram
 bench_silesia
 bench_superpage
+bench_hybmem_v11
 memlab
 wordzero_exp
 round3

@@ -81,6 +81,18 @@ Reproducible via `make -C kmodule && bash vm/build_initramfs.sh && ./vm/run_vm_t
 
 **`hybmem_hybrid` beats Linux's built-in `lz4` on ratio (`3.67×` vs `3.47×`), compress speed (`1.58×` faster), decompress speed (`3.89 GB/s` vs `3.75 GB/s`), `POINTER_TBL` (`3.6×` faster, `1.94×` better ratio), and `HIGH_ENTROPY` (`3.1×` faster) — while being `26.1×` faster to compress and `9.6×` faster to decompress than `zstd`.**
 
+## v1.1 Breakthrough: Immutable Cold-16KB + 10% Hot-4KB Raw LRU (`bench_hybmem_v11.c`)
+
+Apples-to-apples, warmup included, identical pre-generated index sequences, full byte-for-byte verification. **Honest total RAM ratio** charges cold payload + block meta + decode cache + hot tier + 1-byte hit counters + `slot_of[]` map:
+
+| Corpus (31 real classic files) | `4 KB zstd -2` (baseline) | **`16 KB z1 + 10% Hot-4KB LRU`** | Win |
+|---|---:|---:|---|
+| **Canterbury (2.61 MiB)** | `2.22×` \| `6.3 µs` 80/20 p50 | **`2.74×` \| `0.3 µs` 80/20 p50** (56% hit) | **+23% ratio, 21× faster p50** |
+| **Canterbury Large (10.62 MiB)** | `1.79×` \| `15.0 µs` 80/20 p50 | **`2.16×` \| `0.5 µs` 80/20 p50** (62% hit) | **+21% ratio, 30× faster p50** |
+| **Calgary (2.98 MiB)** | `1.63×` \| `6.0 µs` 80/20 p50 | **`2.04×` \| `0.3 µs` 80/20 p50** (57% hit) | **+25% ratio, 20× faster p50** |
+
+*Trade-off:* on a 100% cold uniform-random miss (zero locality), 16 KB `zstd 1` takes `44.5–56.0 µs` p50 vs `7.4–11.0 µs` for 4 KB `zstd -2`.
+
 ## License
 - Userspace library, NBD daemon, and benchmarks: **MIT** (`LICENSE`)
 - Kernel module (`kmodule/hybmem_comp.c`): **GPL-2.0**
