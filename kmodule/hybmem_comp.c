@@ -22,6 +22,7 @@
 #include <linux/string.h>
 #include <linux/types.h>
 #include <linux/bitops.h>
+#include <linux/slab.h>
 #include <crypto/internal/scompress.h>
 
 #define HYBMEM_K_PAGE_SIZE     4096
@@ -210,9 +211,23 @@ static int hybmem_k_decompress(struct crypto_scomp *tfm, const u8 *src,
 	return -EINVAL;
 }
 
+static void *hybmem_k_alloc_ctx(void)
+{
+	return kzalloc(1, GFP_KERNEL);
+}
+
+static void hybmem_k_free_ctx(void *ctx)
+{
+	kfree(ctx);
+}
+
 static struct scomp_alg hybmem_scomp = {
 	.compress	= hybmem_k_compress,
 	.decompress	= hybmem_k_decompress,
+	.streams	= {
+		.alloc_ctx = hybmem_k_alloc_ctx,
+		.free_ctx  = hybmem_k_free_ctx,
+	},
 	.base		= {
 		.cra_name        = "hybmem_bz",
 		.cra_driver_name = "hybmem_bz-scomp",

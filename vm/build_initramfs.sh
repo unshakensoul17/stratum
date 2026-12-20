@@ -14,6 +14,7 @@ for cmd in sh mount grep cat echo insmod rmmod lsmod poweroff sleep dmesg; do
 done
 
 cp "$KO" "$ROOT/hybmem_comp.ko"
+cp "$VMDIR/../kmodule/hybmem_kbench.ko" "$ROOT/hybmem_kbench.ko"
 
 cat >"$ROOT/init" <<'EOF'
 #!/bin/sh
@@ -30,19 +31,25 @@ if [ $? -ne 0 ]; then
 fi
 
 echo "--- /proc/crypto entry ---"
-grep -A 6 "hybmem_bz" /proc/crypto || echo "FAIL: hybmem_bz not found in /proc/crypto"
+grep -A 7 "hybmem_bz" /proc/crypto || echo "FAIL: hybmem_bz not found in /proc/crypto"
 
-echo "--- lsmod ---"
-lsmod | grep hybmem_comp
+echo "--- Running in-kernel 2,560 x 4KB round-trip benchmark ---"
+insmod /hybmem_kbench.ko
+if [ $? -ne 0 ]; then
+    echo "FAIL: insmod hybmem_kbench.ko failed"
+    dmesg | tail -n 20
+    poweroff -f
+fi
 
+dmesg | grep hybmem_kbench
+rmmod hybmem_kbench
 rmmod hybmem_comp
 if [ $? -ne 0 ]; then
     echo "FAIL: rmmod hybmem_comp failed"
     poweroff -f
 fi
 
-echo "=== HYBMEM KERNEL MODULE VM TEST PASSED ==="
-dmesg | grep hybmem_comp | tail -n 5
+echo "=== HYBMEM IN-KERNEL BENCHMARK & VM TEST PASSED ==="
 poweroff -f
 EOF
 chmod +x "$ROOT/init"
