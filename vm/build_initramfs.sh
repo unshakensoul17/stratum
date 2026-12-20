@@ -21,6 +21,12 @@ unzstd -q -f "/lib/modules/$KVER/kernel/lib/lz4/lz4_compress.ko.zst" -o "$ROOT/l
 unzstd -q -f "/lib/modules/$KVER/kernel/crypto/lz4.ko.zst" -o "$ROOT/lz4.ko"
 unzstd -q -f "/lib/modules/$KVER/kernel/crypto/zstd.ko.zst" -o "$ROOT/zstd.ko"
 
+# Bundle real-world corpus files (capped to 2 MiB each in kbench)
+cp /usr/lib/x86_64-linux-gnu/libc.so.6 "$ROOT/corpus_libc.bin"
+cp /usr/bin/python3 "$ROOT/corpus_py.bin"
+cp /home/unshakensoul/Convico_AdMob_Implementation_Guide.pdf "$ROOT/corpus_pdf.bin"
+cp /home/unshakensoul/Kavana-100-story-openings.json "$ROOT/corpus_json.bin"
+
 cat >"$ROOT/init" <<'EOF'
 #!/bin/sh
 mount -t proc none /proc

@@ -26,7 +26,7 @@
 #define HH_TAG_RAW       0x00
 #define HH_TAG_BASEZERO  0x01
 #define HH_TAG_LZ4       0x02
-#define HH_ENTROPY_THR   150
+#define HH_ENTROPY_THR   140
 
 static inline int hh_entropy_distinct_256(const u8 *p)
 {
@@ -166,6 +166,28 @@ static void hh_free_ctx(void *ctx)
 	vfree(ctx);
 }
 
+/* Fast 1-pass check: counts whether BaseZero (sparse zeros or repeated base)
+ * is worth attempting by inspecting just the first 8 u64 words (64B). */
+static inline int hh_looks_sparse_or_ptr(const u8 *p)
+{
+	const u64 *w = (const u64 *)p;
+	u64 base = 0;
+	int zeros = 0, same_hi = 0, i;
+
+	for (i = 0; i < 8; i++) {
+		u64 v = w[i];
+
+		if (v == 0) {
+			zeros++;
+		} else if (base == 0) {
+			base = v;
+		} else if ((v ^ base) < 65536ULL) {
+			same_hi++;
+		}
+	}
+	return (zeros >= 2 || same_hi >= 2);
+}
+
 static int hh_compress(struct crypto_scomp *tfm, const u8 *src,
 		       unsigned int slen, u8 *dst, unsigned int *dlen,
 		       void *ctx)
@@ -183,8 +205,8 @@ static int hh_compress(struct crypto_scomp *tfm, const u8 *src,
 			return 0;
 		}
 
-		/* Tier 2: BaseZero (accept when <= 50% of 4KB -> beats LZ4 on sparse/ptr!) */
-		{
+		/* Tier 2: BaseZero ONLY when first 64B shows sparse zeros or ptr deltas! */
+		if (hh_looks_sparse_or_ptr(src)) {
 			size_t bmax = min_t(size_t, *dlen, HH_PAGE_SIZE / 2);
 			size_t bsz = hh_basezero_encode_4k(src, dst, bmax);
 
