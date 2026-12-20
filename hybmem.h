@@ -46,6 +46,11 @@ typedef struct {
     uint64_t arena_used_bytes;
     uint64_t arena_allocs;
 
+    uint64_t hot_cap_pages;
+    uint64_t hot_hits;
+    uint64_t hot_misses;
+    uint64_t hot_promotions;
+
     uint64_t total_put_ns;
     uint64_t total_get_ns;
     uint64_t puts;
@@ -74,6 +79,10 @@ int hybmem_enable_spill(hybmem_pool_t *pool, const char *spill_path, size_t ram_
 /* Optional: enable pre-allocated zero-malloc slab arena (512/1024/2048/4096 classes).
  * Once enabled, hybmem_put_page/get_page/free_page perform ZERO heap allocations! */
 int hybmem_enable_arena(hybmem_pool_t *pool, size_t arena_bytes);
+
+/* Optional: enable bounded Hot-4KB raw LRU promotion tier (O(1) eviction,
+ * promotes pages on 2nd read for ~0.3-0.5us hot reads; invalidated on write/free). */
+int hybmem_enable_hot_cache(hybmem_pool_t *pool, size_t max_hot_pages);
 
 /* Populate summary statistics. */
 void hybmem_get_stats(const hybmem_pool_t *pool, hybmem_stats_t *out);

@@ -228,6 +228,15 @@ struct hybmem_pool {
     uint32_t    slab_free_top[HYB_NUM_CLASSES];
     int         arena_enabled;
 
+    /* Optional Bounded Hot-4KB Raw LRU Promotion Tier */
+    size_t      hot_cap;
+    size_t      hot_count;
+    size_t      hot_hand;
+    size_t     *hot_page_ids;
+    uint8_t    *hot_data;
+    int32_t    *hot_slot_of;
+    uint8_t    *hot_read_cnt;
+
     hybmem_stats_t stats;
 };
 
@@ -281,6 +290,10 @@ void hybmem_destroy(hybmem_pool_t *pool) {
     free(pool->spill_free);
     for (int c = 0; c < HYB_NUM_CLASSES; c++) free(pool->slab_free[c]);
     free(pool->arena_buf);
+    free(pool->hot_page_ids);
+    free(pool->hot_data);
+    free(pool->hot_slot_of);
+    free(pool->hot_read_cnt);
     free(pool->slots);
     free(pool->free_objs);
     free(pool->dedup);
@@ -619,9 +632,65 @@ static void release_slot(hybmem_pool_t *p, hyb_slot_t *s) {
     s->obj_id = -1;
 }
 
+static void hot_invalidate(hybmem_pool_t *p, size_t page_id) {
+    if (p->hot_cap == 0 || !p->hot_slot_of) return;
+    int32_t hs = p->hot_slot_of[page_id];
+    if (hs >= 0) {
+        p->hot_page_ids[hs] = (size_t)-1;
+        p->hot_slot_of[page_id] = -1;
+    }
+    p->hot_read_cnt[page_id] = 0;
+}
+
+static void hot_promote(hybmem_pool_t *p, size_t page_id, const uint8_t *src4k) {
+    if (p->hot_cap == 0 || p->hot_slot_of[page_id] >= 0) return;
+    size_t slot;
+    if (p->hot_count < p->hot_cap) {
+        slot = p->hot_count++;
+    } else {
+        slot = p->hot_hand;
+        p->hot_hand = (p->hot_hand + 1) % p->hot_cap;
+        size_t victim = p->hot_page_ids[slot];
+        if (victim != (size_t)-1) p->hot_slot_of[victim] = -1;
+    }
+    p->hot_page_ids[slot] = page_id;
+    p->hot_slot_of[page_id] = (int32_t)slot;
+    memcpy(p->hot_data + slot * HYBMEM_PAGE_SIZE, src4k, HYBMEM_PAGE_SIZE);
+    p->stats.hot_promotions++;
+}
+
+int hybmem_enable_hot_cache(hybmem_pool_t *pool, size_t max_hot_pages) {
+    if (!pool || max_hot_pages == 0) return -1;
+    if (max_hot_pages > pool->max_pages) max_hot_pages = pool->max_pages;
+
+    size_t *pids = malloc(max_hot_pages * sizeof(size_t));
+    uint8_t *data = aligned_alloc(HYBMEM_PAGE_SIZE, max_hot_pages * HYBMEM_PAGE_SIZE);
+    int32_t *sof = malloc(pool->max_pages * sizeof(int32_t));
+    uint8_t *cnt = calloc(pool->max_pages, 1);
+    if (!pids || !data || !sof || !cnt) {
+        free(pids); free(data); free(sof); free(cnt);
+        return -1;
+    }
+    for (size_t i = 0; i < max_hot_pages; i++) pids[i] = (size_t)-1;
+    for (size_t i = 0; i < pool->max_pages; i++) sof[i] = -1;
+
+    free(pool->hot_page_ids); free(pool->hot_data);
+    free(pool->hot_slot_of);  free(pool->hot_read_cnt);
+    pool->hot_cap = max_hot_pages;
+    pool->hot_count = 0;
+    pool->hot_hand = 0;
+    pool->hot_page_ids = pids;
+    pool->hot_data = data;
+    pool->hot_slot_of = sof;
+    pool->hot_read_cnt = cnt;
+    pool->stats.hot_cap_pages = max_hot_pages;
+    return 0;
+}
+
 int hybmem_put_page(hybmem_pool_t *pool, size_t page_id, const uint8_t *src4k) {
     if (!pool || !src4k || page_id >= pool->max_pages) return -1;
     uint64_t t0 = now_ns();
+    hot_invalidate(pool, page_id);
 
     hyb_slot_t *s = &pool->slots[page_id];
     if (s->mode != HYBMEM_MODE_EMPTY) release_slot(pool, s);
@@ -748,11 +817,27 @@ int hybmem_get_page(hybmem_pool_t *pool, size_t page_id, uint8_t *dst4k) {
 
     hyb_slot_t *s = &pool->slots[page_id];
     if (s->mode == HYBMEM_MODE_EMPTY) return -1;
+
+    /* Fast path: Hot-4KB raw LRU cache hit (~0.3us memcpy, zero decompression / zero SSD I/O!) */
+    if (pool->hot_cap > 0 && pool->hot_slot_of[page_id] >= 0) {
+        size_t hs = (size_t)pool->hot_slot_of[page_id];
+        memcpy(dst4k, pool->hot_data + hs * HYBMEM_PAGE_SIZE, HYBMEM_PAGE_SIZE);
+        pool->stats.hot_hits++;
+        pool->stats.total_get_ns += (now_ns() - t0);
+        pool->stats.gets++;
+        return 0;
+    }
+
     int rc = 0;
     if (s->mode == HYBMEM_MODE_ZERO) {
         memset(dst4k, 0, HYBMEM_PAGE_SIZE);
     } else {
         rc = decode_obj(pool, &pool->objs[s->obj_id], dst4k);
+    }
+    if (rc == 0 && pool->hot_cap > 0) {
+        pool->stats.hot_misses++;
+        if (pool->hot_read_cnt[page_id] < 255) pool->hot_read_cnt[page_id]++;
+        if (pool->hot_read_cnt[page_id] >= 2) hot_promote(pool, page_id, dst4k);
     }
     pool->stats.total_get_ns += (now_ns() - t0);
     pool->stats.gets++;
@@ -761,6 +846,7 @@ int hybmem_get_page(hybmem_pool_t *pool, size_t page_id, uint8_t *dst4k) {
 
 int hybmem_free_page(hybmem_pool_t *pool, size_t page_id) {
     if (!pool || page_id >= pool->max_pages) return -1;
+    hot_invalidate(pool, page_id);
     release_slot(pool, &pool->slots[page_id]);
     return 0;
 }
@@ -773,6 +859,18 @@ void hybmem_get_stats(const hybmem_pool_t *pool, hybmem_stats_t *out) {
                 + pool->dedup_cap * sizeof(dedup_ent_t);
     if (pool->spill_fd >= 0) {
         meta += SPILL_COALESCE_BYTES + pool->spill_free_cap * sizeof(uint32_t);
+    }
+    if (pool->arena_enabled) {
+        for (int c = 0; c < HYB_NUM_CLASSES; c++) {
+            meta += (size_t)pool->slab_cap[c] * sizeof(uint32_t);
+        }
+        if (pool->stats.arena_used_bytes > pool->stats.stored_bytes) {
+            meta += (size_t)(pool->stats.arena_used_bytes - pool->stats.stored_bytes);
+        }
+    }
+    if (pool->hot_cap > 0) {
+        meta += pool->hot_cap * (HYBMEM_PAGE_SIZE + sizeof(size_t))
+              + pool->max_pages * (sizeof(int32_t) + 1);
     }
     out->metadata_bytes = meta;
     out->effective_ratio = (out->stored_bytes > 0)

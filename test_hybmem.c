@@ -265,6 +265,41 @@ int main(void) {
     printf("Zero-malloc Slab Arena free-all leak check: PASSED (arena_used=0 bytes)\n");
     hybmem_destroy(pool);
 
+    /* ---------- Hot-4KB Raw LRU Promotion & Invalidation Regression Test ---------- */
+    pool = hybmem_create(1024);
+    assert(pool != NULL);
+    assert(hybmem_enable_hot_cache(pool, 64) == 0);
+    for (size_t i = 0; i < 256; i++) {
+        assert(hybmem_put_page(pool, i, orig + i * HYBMEM_PAGE_SIZE) == 0);
+    }
+    /* Read page 5 twice -> promotes into Hot-4KB LRU; 3rd read MUST hit cache */
+    assert(hybmem_get_page(pool, 5, out) == 0 && memcmp(out, orig + 5 * HYBMEM_PAGE_SIZE, HYBMEM_PAGE_SIZE) == 0);
+    assert(hybmem_get_page(pool, 5, out) == 0 && memcmp(out, orig + 5 * HYBMEM_PAGE_SIZE, HYBMEM_PAGE_SIZE) == 0);
+    assert(hybmem_get_page(pool, 5, out) == 0 && memcmp(out, orig + 5 * HYBMEM_PAGE_SIZE, HYBMEM_PAGE_SIZE) == 0);
+    hybmem_get_stats(pool, &st);
+    assert(st.hot_promotions == 1 && st.hot_hits == 1);
+    /* Overwrite page 5 -> MUST invalidate hot cache (zero stale read!) */
+    uint8_t fresh[HYBMEM_PAGE_SIZE];
+    memset(fresh, 0xCC, sizeof(fresh));
+    assert(hybmem_put_page(pool, 5, fresh) == 0);
+    assert(hybmem_get_page(pool, 5, out) == 0 && memcmp(out, fresh, HYBMEM_PAGE_SIZE) == 0);
+    /* Free page 5 -> MUST invalidate hot cache */
+    assert(hybmem_free_page(pool, 5) == 0);
+    assert(hybmem_get_page(pool, 5, out) == -1);
+    /* Hammer 128 hot pages through 64-slot LRU (forces clock eviction) + verify */
+    for (size_t r = 0; r < 6; r++) {
+        for (size_t i = 10; i < 138; i++) {
+            assert(hybmem_get_page(pool, i, out) == 0);
+            assert(memcmp(out, orig + i * HYBMEM_PAGE_SIZE, HYBMEM_PAGE_SIZE) == 0);
+        }
+    }
+    hybmem_get_stats(pool, &st);
+    assert(st.hot_promotions > 64);
+    printf("Hot-4KB LRU Promotion & Invalidation PASSED: hits=%llu misses=%llu promotions=%llu (total_ram_ratio=%.2fx)\n",
+           (unsigned long long)st.hot_hits, (unsigned long long)st.hot_misses,
+           (unsigned long long)st.hot_promotions, st.total_ram_ratio);
+    hybmem_destroy(pool);
+
     free(orig);
     free(out);
     free(libc_buf);

@@ -90,12 +90,12 @@ static void print_stats(const hybmem_pool_t *pool, const char *label) {
     hybmem_stats_t st;
     hybmem_get_stats(pool, &st);
     fprintf(stderr,
-            "[hybmem-nbd %s] live=%zu/%zu (%.1f MiB -> %.2f MiB RAM, ratio=%.2fx) "
+            "[hybmem-nbd %s] live=%zu/%zu (%.1f MiB -> %.2f MiB RAM, ratio=%.2fx, total=%.2fx) "
             "zero=%llu dedup=%llu raw=%llu bz=%llu zstd=%llu spilled=%llu "
-            "(flushes=%llu wr=%.2fMiB rd=%.2fMiB) arena=%.2f/%.2fMiB avg_put=%.0fns avg_get=%.0fns\n",
+            "(flushes=%llu wr=%.2fMiB rd=%.2fMiB) arena=%.2f/%.2fMiB hot=%llu/%llu avg_put=%.0fns avg_get=%.0fns\n",
             label, st.live_pages, st.total_pages,
             st.logical_bytes / 1048576.0, st.stored_bytes / 1048576.0,
-            st.effective_ratio,
+            st.effective_ratio, st.total_ram_ratio,
             (unsigned long long)st.count_zero,
             (unsigned long long)st.count_dedup,
             (unsigned long long)st.count_raw_bypass,
@@ -107,6 +107,8 @@ static void print_stats(const hybmem_pool_t *pool, const char *label) {
             st.spill_bytes_read / 1048576.0,
             st.arena_used_bytes / 1048576.0,
             st.arena_cap_bytes / 1048576.0,
+            (unsigned long long)st.hot_hits,
+            (unsigned long long)(st.hot_hits + st.hot_misses),
             st.puts ? (double)st.total_put_ns / st.puts : 0.0,
             st.gets ? (double)st.total_get_ns / st.gets : 0.0);
 }
@@ -361,7 +363,7 @@ static void usage(const char *prog) {
     fprintf(stderr,
             "Usage:\n"
             "  %s --selftest\n"
-            "  sudo %s --dev /dev/nbd0 --size-mb 1024 [--mlock] [--arena-mb 256] [--spill-file /path --ram-budget-mb 256]\n\n"
+            "  sudo %s --dev /dev/nbd0 --size-mb 1024 [--mlock] [--arena-mb 256] [--hot-cache-mb 16] [--spill-file /path --ram-budget-mb 256]\n\n"
             "Send SIGUSR1 to print live compression stats.\n",
             prog, prog);
 }
@@ -371,6 +373,7 @@ int main(int argc, char **argv) {
     const char *spill_file = NULL;
     size_t ram_budget_mb = 0;
     size_t arena_mb = 0;
+    size_t hot_cache_mb = 0;
     size_t size_mb = 512;
     int do_selftest = 0;
     int do_mlock = 0;
@@ -383,6 +386,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--spill-file") == 0 && i + 1 < argc) spill_file = argv[++i];
         else if (strcmp(argv[i], "--ram-budget-mb") == 0 && i + 1 < argc) ram_budget_mb = (size_t)strtoull(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--arena-mb") == 0 && i + 1 < argc) arena_mb = (size_t)strtoull(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--hot-cache-mb") == 0 && i + 1 < argc) hot_cache_mb = (size_t)strtoull(argv[++i], NULL, 10);
         else { usage(argv[0]); return 1; }
     }
 
@@ -415,6 +419,17 @@ int main(int argc, char **argv) {
             return 1;
         }
         fprintf(stderr, "hybmem-nbd: zero-malloc slab arena enabled (%zu MiB)\n", arena_mb);
+    }
+
+    if (hot_cache_mb > 0) {
+        size_t hp = (hot_cache_mb * 1024 * 1024) / HYBMEM_PAGE_SIZE;
+        if (hybmem_enable_hot_cache(pool, hp) != 0) {
+            perror("hybmem_enable_hot_cache");
+            hybmem_destroy(pool);
+            return 1;
+        }
+        fprintf(stderr, "hybmem-nbd: Hot-4KB raw LRU cache enabled (%zu MiB, %zu pages)\n",
+                hot_cache_mb, hp);
     }
 
     if (spill_file && ram_budget_mb > 0) {
