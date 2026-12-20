@@ -13,6 +13,7 @@
 test_hybmem
 test_hybmem_asan
 hybmem-nbd
+hybmem-ublk
 bench_vs_zram
 bench_silesia
 bench_superpage
