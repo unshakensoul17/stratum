@@ -82,8 +82,9 @@ int main(void) {
     hybmem_stats_t st;
     hybmem_get_stats(pool, &st);
     printf("=== HYBMEM LIBRARY TEST PASSED (8,192 / 8,192 byte-for-byte) ===\n");
-    printf("Logical: %.2f MiB -> Stored: %.2f MiB | Effective Ratio: %.2fx\n",
-           st.logical_bytes / 1048576.0, st.stored_bytes / 1048576.0, st.effective_ratio);
+    printf("Logical: %.2f MiB -> Stored: %.2f MiB payload (ratio=%.2fx) | +Meta: %.2f MiB (total_ram_ratio=%.2fx)\n",
+           st.logical_bytes / 1048576.0, st.stored_bytes / 1048576.0, st.effective_ratio,
+           st.metadata_bytes / 1048576.0, st.total_ram_ratio);
     printf("Tiers: zero=%llu dedup=%llu raw_bypass=%llu basezero=%llu zstd=%llu\n",
            (unsigned long long)st.count_zero,
            (unsigned long long)st.count_dedup,
@@ -171,6 +172,36 @@ int main(void) {
            st.spill_bytes_written / 1048576.0,
            st.spill_bytes_read / 1048576.0);
 
+    /* Regression test: reuse an unflushed spill slot inside coalesce_buf! */
+    {
+        const char *rpath = "/home/unshakensoul/memlab/test_coalesce_reg.bin";
+        hybmem_pool_t *rp = hybmem_create(64);
+        assert(rp != NULL);
+        assert(hybmem_enable_spill(rp, rpath, 4096) == 0); /* tiny 4KB cap -> immediate spill */
+        uint8_t pA[HYBMEM_PAGE_SIZE], pB[HYBMEM_PAGE_SIZE], pC[HYBMEM_PAGE_SIZE], got[HYBMEM_PAGE_SIZE];
+        memset(pA, 0x11, sizeof(pA));
+        memset(pB, 0x22, sizeof(pB));
+        memset(pC, 0x33, sizeof(pC));
+        for (int i = 0; i < HYBMEM_PAGE_SIZE; i++) { pA[i] ^= (uint8_t)(i * 7); pB[i] ^= (uint8_t)(i * 13); pC[i] ^= (uint8_t)(i * 19); }
+        assert(hybmem_put_page(rp, 0, pA) == 0);
+        assert(hybmem_put_page(rp, 1, pB) == 0); /* spills pA into coalesce_buf slot 0 */
+        assert(hybmem_free_page(rp, 0) == 0);    /* frees unflushed slot 0! */
+        assert(hybmem_put_page(rp, 2, pC) == 0); /* spills pB into reused slot 0 */
+        assert(hybmem_get_page(rp, 1, got) == 0);
+        if (memcmp(got, pB, HYBMEM_PAGE_SIZE) != 0) {
+            fprintf(stderr, "COALESCE_BUF CORRUPTION REGRESSION FAILED!\n");
+            return 4;
+        }
+        assert(hybmem_get_page(rp, 2, got) == 0);
+        if (memcmp(got, pC, HYBMEM_PAGE_SIZE) != 0) {
+            fprintf(stderr, "COALESCE_BUF PAGE 2 REGRESSION FAILED!\n");
+            return 5;
+        }
+        hybmem_destroy(rp);
+        unlink(rpath);
+        printf("Regression (unflushed coalesce_buf slot reuse): PASSED\n");
+    }
+
     /* Prove bounded disk growth: churn 12,000 overwrites/frees and verify slot reuse! */
     for (size_t iter = 0; iter < 12000; iter++) {
         size_t slot = iter % 1024;
@@ -183,6 +214,16 @@ int main(void) {
             memcpy(out, &stamp, 8);
             assert(hybmem_put_page(pool, slot, out) == 0);
         }
+    }
+    /* Verify all live churned slots byte-for-byte */
+    for (size_t slot = 1; slot < 1024; slot += 2) {
+        size_t last_iter = (size_t)(((11999 - slot) / 1024) * 1024 + slot);
+        uint8_t expected[HYBMEM_PAGE_SIZE];
+        memcpy(expected, orig + ((last_iter * 19) % NPAGES) * HYBMEM_PAGE_SIZE, HYBMEM_PAGE_SIZE);
+        uint64_t stamp = (uint64_t)(last_iter + 0xABCDEF00ULL);
+        memcpy(expected, &stamp, 8);
+        assert(hybmem_get_page(pool, slot, out) == 0);
+        assert(memcmp(out, expected, HYBMEM_PAGE_SIZE) == 0);
     }
     hybmem_get_stats(pool, &st);
     assert(st.spill_slots_reused > 0);

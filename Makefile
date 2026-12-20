@@ -27,10 +27,13 @@ hybmem-nbd: hybmem_nbd.c libhybmem.a hybmem.h
 bench_vs_zram: bench_vs_zram.c libhybmem.a hybmem.h
 	$(CC) $(CFLAGS) bench_vs_zram.c libhybmem.a -lzstd -lpthread -o bench_vs_zram
 
+bench_silesia: bench_silesia.c libhybmem.a hybmem.h
+	$(CC) $(CFLAGS) bench_silesia.c libhybmem.a -lzstd -lz -lpthread -o bench_silesia
+
 test: test_hybmem test_sharded hybmem-nbd
 	./test_hybmem
 	./test_sharded
 	./hybmem-nbd --selftest
 
 clean:
-	rm -f *.o libhybmem.a test_hybmem hybmem-nbd
+	rm -f *.o libhybmem.a test_hybmem test_sharded hybmem-nbd bench_vs_zram bench_silesia

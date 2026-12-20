@@ -26,7 +26,7 @@
 #define HH_TAG_RAW       0x00
 #define HH_TAG_BASEZERO  0x01
 #define HH_TAG_LZ4       0x02
-#define HH_ENTROPY_THR   140
+#define HH_ENTROPY_THR   150 /* matches userspace ENTROPY_THRESHOLD */
 
 static inline int hh_entropy_distinct_256(const u8 *p)
 {
@@ -42,6 +42,10 @@ static inline int hh_entropy_distinct_256(const u8 *p)
 
 			bm[b >> 6] |= (1ULL << (b & 63));
 		}
+		if (s >= 2 &&
+		    (hweight64(bm[0]) + hweight64(bm[1]) +
+		     hweight64(bm[2]) + hweight64(bm[3])) >= HH_ENTROPY_THR)
+			return HH_ENTROPY_THR;
 	}
 	return hweight64(bm[0]) + hweight64(bm[1]) +
 	       hweight64(bm[2]) + hweight64(bm[3]);
@@ -158,21 +162,21 @@ static int hh_basezero_decode_4k(const u8 *src, unsigned int slen,
 
 static void *hh_alloc_ctx(void)
 {
-	return vzalloc(LZ4_MEM_COMPRESS);
+	return kvzalloc(LZ4_MEM_COMPRESS, GFP_KERNEL);
 }
 
 static void hh_free_ctx(void *ctx)
 {
-	vfree(ctx);
+	kvfree(ctx);
 }
 
-/* Fast 1-pass check: counts whether BaseZero (sparse zeros or repeated base)
- * is worth attempting by inspecting just the first 8 u64 words (64B). */
+/* Fast 1-pass check: counts whether BaseZero (sparse zeros or signed int16 deltas)
+ * is worth attempting by inspecting the first 8 u64 words (64B). */
 static inline int hh_looks_sparse_or_ptr(const u8 *p)
 {
 	const u64 *w = (const u64 *)p;
 	u64 base = 0;
-	int zeros = 0, same_hi = 0, i;
+	int zeros = 0, deltas = 0, i;
 
 	for (i = 0; i < 8; i++) {
 		u64 v = w[i];
@@ -181,11 +185,14 @@ static inline int hh_looks_sparse_or_ptr(const u8 *p)
 			zeros++;
 		} else if (base == 0) {
 			base = v;
-		} else if ((v ^ base) < 65536ULL) {
-			same_hi++;
+		} else {
+			s64 diff = (s64)(v - base);
+
+			if (diff >= -32768 && diff <= 32767)
+				deltas++;
 		}
 	}
-	return (zeros >= 2 || same_hi >= 2);
+	return (zeros >= 2 || deltas >= 2);
 }
 
 static int hh_compress(struct crypto_scomp *tfm, const u8 *src,

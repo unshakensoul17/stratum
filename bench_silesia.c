@@ -67,9 +67,15 @@ static res_t run_zstd_file(const sfile_t *sf, int level, ZSTD_CCtx *cc, ZSTD_DCt
     res_t r = {0};
     size_t pos = 0;
     uint64_t t0 = now_ns();
+    /* Match HYBMEM stripped frame header flags for strict apples-to-apples! */
+    ZSTD_CCtx_setParameter(cc, ZSTD_c_compressionLevel, level);
+    ZSTD_CCtx_setParameter(cc, ZSTD_c_windowLog, 12);
+    ZSTD_CCtx_setParameter(cc, ZSTD_c_contentSizeFlag, 0);
+    ZSTD_CCtx_setParameter(cc, ZSTD_c_checksumFlag, 0);
+    ZSTD_CCtx_setParameter(cc, ZSTD_c_dictIDFlag, 0);
     for (size_t i = 0; i < sf->pages; i++) {
-        size_t sz = ZSTD_compressCCtx(cc, arena + pos, PAGE_SIZE + 64,
-                                      sf->buf + i * PAGE_SIZE, PAGE_SIZE, level);
+        size_t sz = ZSTD_compress2(cc, arena + pos, PAGE_SIZE + 64,
+                                   sf->buf + i * PAGE_SIZE, PAGE_SIZE);
         if (ZSTD_isError(sz) || sz >= PAGE_SIZE) {
             memcpy(arena + pos, sf->buf + i * PAGE_SIZE, PAGE_SIZE);
             sz = PAGE_SIZE; raw[i] = 1;
@@ -149,8 +155,8 @@ static res_t run_hybmem_file(const sfile_t *sf, uint8_t *chk) {
     }
     r.d_ms = (now_ns() - t0) / 1e6;
 
-    /* Verify sample byte-for-byte integrity */
-    for (size_t i = 0; i < sf->pages; i += 64) {
+    /* Verify EVERY page byte-for-byte outside timed loop (matches baselines!) */
+    for (size_t i = 0; i < sf->pages; i++) {
         assert(hybmem_get_page(pool, i, chk) == 0);
         assert(memcmp(chk, sf->buf + i * PAGE_SIZE, PAGE_SIZE) == 0);
     }

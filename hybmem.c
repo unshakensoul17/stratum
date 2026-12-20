@@ -6,6 +6,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <zstd.h>
+#ifdef __SSE4_2__
+#include <nmmintrin.h>
+#endif
 
 #define WORDS_PER_PAGE (HYBMEM_PAGE_SIZE / 8) /* 512 */
 #define ENTROPY_THRESHOLD 150
@@ -20,8 +23,16 @@ static inline uint64_t now_ns(void) {
 }
 
 static inline uint64_t hash_page(const uint8_t *p) {
-    /* Fast 32-word (256B strided) splitmix-style hash; full memcmp verifies hits. */
     const uint64_t *w = (const uint64_t *)p;
+#ifdef __SSE4_2__
+    uint64_t h0 = 0x9e3779b97f4a7c15ULL;
+    uint64_t h1 = 0xbf58476d1ce4e5b9ULL;
+    for (int i = 0; i < WORDS_PER_PAGE; i += 16) {
+        h0 = _mm_crc32_u64(h0, w[i]);
+        h1 = _mm_crc32_u64(h1, w[i + 8]);
+    }
+    return (h0 << 32) ^ h1 ^ (h0 * 0x94d049bb133111ebULL);
+#else
     uint64_t h = 0x9e3779b97f4a7c15ULL;
     for (int i = 0; i < WORDS_PER_PAGE; i += 16) {
         h ^= w[i] ^ (w[i + 4] << 11) ^ (w[i + 8] >> 7) ^ w[i + 12];
@@ -31,25 +42,27 @@ static inline uint64_t hash_page(const uint8_t *p) {
     h *= 0x94d049bb133111ebULL;
     h ^= h >> 31;
     return h;
+#endif
 }
 
-/* Single L1 cache-line (64B) fused probe:
- *  - is_ascii: if MSB is clear across all 64 bytes, mathematically impossible
- *    to hit high-entropy >= 150 (wait: checks first line; skip full 256B probe!).
- *  - try_bz:   only run BaseZero if >= 2 zero words or >= 2 close-pointer deltas. */
-static inline void probe_line0(const uint8_t *p, int *is_ascii, int *try_bz) {
+/* Fast 64B probe: only attempt BaseZero if >= 2 zero words or >= 2 signed int16 deltas.
+ * NOTE: Does NOT skip EntropyGate on ASCII headers (avoids false misses on ASCII+random pages). */
+static inline int looks_sparse_or_ptr(const uint8_t *p) {
     const uint64_t *w = (const uint64_t *)p;
-    uint64_t or_all = 0, base = 0;
-    int zeros = 0, same_hi = 0;
+    uint64_t base = 0;
+    int zeros = 0, deltas = 0;
     for (int i = 0; i < 8; i++) {
         uint64_t v = w[i];
-        or_all |= v;
-        if (v == 0) zeros++;
-        else if (base == 0) base = v;
-        else if ((v ^ base) < 65536ULL) same_hi++;
+        if (v == 0) {
+            zeros++;
+        } else if (base == 0) {
+            base = v;
+        } else {
+            int64_t diff = (int64_t)(v - base);
+            if (diff >= -32768 && diff <= 32767) deltas++;
+        }
     }
-    *is_ascii = ((or_all & 0x8080808080808080ULL) == 0);
-    *try_bz   = (zeros >= 2 || same_hi >= 2);
+    return (zeros >= 2 || deltas >= 2);
 }
 
 static inline int page_is_all_zero(const uint8_t *p) {
@@ -70,6 +83,11 @@ static inline int entropy_distinct_256(const uint8_t *p) {
         for (int j = 0; j < 64; j++) {
             uint8_t b = q[j];
             bm[b >> 6] |= (1ULL << (b & 63));
+        }
+        if (s >= 2 &&
+            (__builtin_popcountll(bm[0]) + __builtin_popcountll(bm[1]) +
+             __builtin_popcountll(bm[2]) + __builtin_popcountll(bm[3])) >= ENTROPY_THRESHOLD) {
+            return ENTROPY_THRESHOLD;
         }
     }
     return __builtin_popcountll(bm[0]) + __builtin_popcountll(bm[1]) +
@@ -241,6 +259,7 @@ hybmem_pool_t *hybmem_create(size_t max_pages) {
     for (size_t i = 0; i < p->dedup_cap; i++) p->dedup[i].obj_id = -1;
     /* Strip per-4KB frame header bloat (known fixed 4KB page size!) */
     ZSTD_CCtx_setParameter(p->cctx, ZSTD_c_compressionLevel, -2);
+    ZSTD_CCtx_setParameter(p->cctx, ZSTD_c_windowLog, 12);
     ZSTD_CCtx_setParameter(p->cctx, ZSTD_c_contentSizeFlag, 0);
     ZSTD_CCtx_setParameter(p->cctx, ZSTD_c_checksumFlag, 0);
     ZSTD_CCtx_setParameter(p->cctx, ZSTD_c_dictIDFlag, 0);
@@ -376,14 +395,25 @@ static int spill_evict_one(hybmem_pool_t *p, int prefer_raw) {
             /* Reuse a reclaimed 4KB slot -> zero monotonic disk growth! */
             slot = p->spill_free[--p->spill_free_top];
             uint64_t off = (uint64_t)slot * HYBMEM_PAGE_SIZE;
-            size_t sent = 0;
-            while (sent < obj->size) {
-                ssize_t w = pwrite(p->spill_fd, obj->data + sent,
-                                   obj->size - sent, (off_t)(off + sent));
-                if (w <= 0) return -1;
-                sent += (size_t)w;
+            if (off >= p->spill_base_off &&
+                off + HYBMEM_PAGE_SIZE <= p->spill_base_off + p->coalesce_len) {
+                /* CRITICAL FIX: slot is still resident in unflushed coalesce_buf!
+                 * Overwrite in-memory buffer directly so decode_obj & spill_flush stay coherent. */
+                uint8_t *dst = p->coalesce_buf + (off - p->spill_base_off);
+                memcpy(dst, obj->data, obj->size);
+                if (obj->size < HYBMEM_PAGE_SIZE) {
+                    memset(dst + obj->size, 0, HYBMEM_PAGE_SIZE - obj->size);
+                }
+            } else {
+                size_t sent = 0;
+                while (sent < obj->size) {
+                    ssize_t w = pwrite(p->spill_fd, obj->data + sent,
+                                       obj->size - sent, (off_t)(off + sent));
+                    if (w <= 0) return -1;
+                    sent += (size_t)w;
+                }
+                p->stats.spill_bytes_written += obj->size;
             }
-            p->stats.spill_bytes_written += obj->size;
             p->stats.spill_slots_reused++;
             obj->spill_off = off;
         } else {
@@ -609,22 +639,25 @@ int hybmem_put_page(hybmem_pool_t *pool, size_t page_id, const uint8_t *src4k) {
 
     /* Tier 0b: Adaptive same-page deduplication
      * When streaming unique data (64+ consecutive misses), sample 1-in-8 pages
-     * to avoid wasting hash/lookup cycles; snaps back to 100% on any hit! */
-    uint64_t h = hash_page(src4k);
+     * and skip hashing/table pollution on non-sampled pages! */
     int do_dedup = (pool->dedup_miss_streak < 64) || ((pool->dedup_sample_ctr++ & 7) == 0);
-    int32_t dup_id = do_dedup ? dedup_lookup(pool, h, src4k) : -1;
-    if (dup_id >= 0) {
-        pool->dedup_miss_streak = 0;
-        pool->objs[dup_id].refcount++;
-        s->mode = HYBMEM_MODE_DEDUP;
-        s->obj_id = dup_id;
-        pool->stats.live_pages++;
-        pool->stats.count_dedup++;
-        pool->stats.total_put_ns += (now_ns() - t0);
-        pool->stats.puts++;
-        return 0;
+    uint64_t h = 0;
+    if (do_dedup) {
+        h = hash_page(src4k);
+        int32_t dup_id = dedup_lookup(pool, h, src4k);
+        if (dup_id >= 0) {
+            pool->dedup_miss_streak = 0;
+            pool->objs[dup_id].refcount++;
+            s->mode = HYBMEM_MODE_DEDUP;
+            s->obj_id = dup_id;
+            pool->stats.live_pages++;
+            pool->stats.count_dedup++;
+            pool->stats.total_put_ns += (now_ns() - t0);
+            pool->stats.puts++;
+            return 0;
+        }
+        if (pool->dedup_miss_streak < 64) pool->dedup_miss_streak++;
     }
-    if (do_dedup && pool->dedup_miss_streak < 64) pool->dedup_miss_streak++;
 
     /* Allocate object slot */
     int32_t obj_id;
@@ -636,18 +669,14 @@ int hybmem_put_page(hybmem_pool_t *pool, size_t page_id, const uint8_t *src4k) {
     const uint8_t *payload = src4k;
     size_t payload_sz = HYBMEM_PAGE_SIZE;
 
-    /* Single L1 cache-line fused probe (ASCII MSB fast-path + sparse/ptr gate) */
-    int is_ascii = 0, try_bz = 0;
-    probe_line0(src4k, &is_ascii, &try_bz);
-
-    /* Tier 1: EntropyGate (skipped in ~6ns when first 64B is pure ASCII!) */
-    if (!is_ascii && entropy_distinct_256(src4k) >= ENTROPY_THRESHOLD) {
+    /* Tier 1: EntropyGate (early-exit 256B probe, threshold 150) */
+    if (entropy_distinct_256(src4k) >= ENTROPY_THRESHOLD) {
         mode = HYBMEM_MODE_RAW;
         pool->stats.count_raw_bypass++;
     } else {
-        /* Tier 2: BaseZero ONLY if first 64B looks sparse/pointer-heavy */
+        /* Tier 2: BaseZero ONLY if first 64B looks sparse/signed-int16-delta */
         size_t bz_sz = HYBMEM_PAGE_SIZE;
-        if (try_bz) {
+        if (looks_sparse_or_ptr(src4k)) {
             bz_sz = basezero_compress(src4k, pool->scratch);
         }
         if (bz_sz <= (HYBMEM_PAGE_SIZE * 55) / 100) {
@@ -677,10 +706,16 @@ int hybmem_put_page(hybmem_pool_t *pool, size_t page_id, const uint8_t *src4k) {
     uint32_t slab_idx = 0;
     if (pool->arena_enabled) {
         copy = arena_alloc_obj(pool, payload_sz, &slab_cls, &slab_idx);
-        if (!copy) return -1; /* zero-malloc strict arena mode */
+        if (!copy) {
+            pool->free_objs[pool->free_top++] = obj_id; /* fix obj_id leak! */
+            return -1;
+        }
     } else {
         copy = malloc(payload_sz);
-        if (!copy) return -1;
+        if (!copy) {
+            pool->free_objs[pool->free_top++] = obj_id; /* fix obj_id leak! */
+            return -1;
+        }
     }
     memcpy(copy, payload, payload_sz);
 
@@ -695,7 +730,7 @@ int hybmem_put_page(hybmem_pool_t *pool, size_t page_id, const uint8_t *src4k) {
     obj->slab_idx = slab_idx;
     obj->spill_off = 0;
 
-    dedup_insert(pool, h, obj_id);
+    if (do_dedup) dedup_insert(pool, h, obj_id);
 
     s->mode = mode;
     s->obj_id = obj_id;
@@ -734,7 +769,16 @@ void hybmem_get_stats(const hybmem_pool_t *pool, hybmem_stats_t *out) {
     if (!pool || !out) return;
     *out = pool->stats;
     out->logical_bytes = out->live_pages * HYBMEM_PAGE_SIZE;
+    size_t meta = pool->max_pages * (sizeof(hyb_slot_t) + sizeof(hyb_obj_t) + sizeof(int32_t))
+                + pool->dedup_cap * sizeof(dedup_ent_t);
+    if (pool->spill_fd >= 0) {
+        meta += SPILL_COALESCE_BYTES + pool->spill_free_cap * sizeof(uint32_t);
+    }
+    out->metadata_bytes = meta;
     out->effective_ratio = (out->stored_bytes > 0)
         ? (double)out->logical_bytes / (double)out->stored_bytes
+        : 0.0;
+    out->total_ram_ratio = (out->stored_bytes + meta > 0)
+        ? (double)out->logical_bytes / (double)(out->stored_bytes + meta)
         : 0.0;
 }

@@ -23,8 +23,10 @@ typedef struct {
     size_t   total_pages;
     size_t   live_pages;
     size_t   logical_bytes;
-    size_t   stored_bytes;      /* payload bytes in pool */
-    double   effective_ratio;
+    size_t   stored_bytes;      /* payload bytes in RAM */
+    size_t   metadata_bytes;    /* honest overhead: slots+objs+free+dedup+spill_meta */
+    double   effective_ratio;   /* payload-only: logical / stored */
+    double   total_ram_ratio;   /* honest: logical / (stored + metadata) */
 
     uint64_t count_zero;
     uint64_t count_dedup;
