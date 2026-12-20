@@ -1,7 +1,8 @@
-# memlab / hybmem — Hybrid Entropy-Aware Compressed Memory Engine (v7.0)
+# stratum — Multi-Tier Hybrid Compressed Memory Engine & Linux `blk-mq` Swap Driver (v7.4)
 
-First-principles compressed memory pool (`libhybmem.a`), zero-dependency Linux **`ublk` (`io_uring`)** and **`NBD`** block devices (`hybmem-ublk`, `hybmem-nbd`), and **Linux 7.0 `scomp_alg` kernel modules** (`kmodule/hybmem_comp.ko`, `kmodule/hybmem_hybrid.ko`, `kmodule/hybmem_lzav.ko`) — designed and benchmarked on low-power hardware (**Intel Celeron N4020 @ 1.10 GHz + Micron 1300 SATA SSD**).
+First-principles compressed memory pool (`libhybmem.a`), zero-dependency Linux **`ublk` (`io_uring`)** and **`NBD`** block devices (`hybmem-ublk`, `hybmem-nbd`), **Linux 7.0 `scomp_alg` kernel modules** (`hybmem_comp.ko`, `hybmem_hybrid.ko`, `hybmem_lzav.ko`), and a **standalone `blk-mq` kernel swap driver** (`kmodule/hybmem_blk.ko`, default `codec=lz4` + 8-class `kmem_cache` slab pool) — built and benchmarked on low-power hardware (**Intel Celeron N4020 @ 1.10 GHz + 3.6 GiB RAM + Micron 1300 SATA SSD**).
 
+> **GitHub:** https://github.com/unshakensoul17/stratum  
 > 📄 **Full technical report:** [docs/hybmem_whitepaper_v7.pdf](docs/hybmem_whitepaper_v7.pdf) (architecture, verified benchmarks, charts, bug postmortems, and honest limitations).
 
 ## Architecture (Per 4 KB Page)
@@ -138,9 +139,49 @@ Apples-to-apples, warmup included, identical pre-generated index sequences, full
 
 > **Stock `zram.ko` finding (`vm/test_zram_kvm.sh`):** Both `hybmem_lzav` and `hybmem_hybrid` register cleanly in `/proc/crypto` (`selftest: passed`), *but* stock Linux 7.0 `zram.ko` uses a hardcoded backend list (`[lzo-rle] lzo lz4 lz4hc zstd deflate 842`) and returns `EINVAL` on arbitrary `/proc/crypto` names written to `/sys/block/zram0/comp_algorithm`.
 
+## v7.2–v7.4: Standalone Linux 7.0 `blk-mq` Swap Driver (`kmodule/hybmem_blk.ko`)
+
+Because stock Linux 7.0 `zram.ko` hardcodes its backend list, `stratum` includes a standalone out-of-tree `blk-mq` swap/block device exposing **`/dev/hybmem0`** (no kernel patch required, full `REQ_OP_DISCARD`, 64 striped slot mutexes, deadlock-safe non-blocking allocation under `ctx->lock`, live stats at `/sys/kernel/hybmem/stats`).
+
+**v2 upgrades (`fd1c550`):**
+- Default **`codec=lz4`** (`LZ4_compress_default` / `LZ4_decompress_safe`, `~2.2×` faster compress than `LZAV 7.2` on a 2-core Celeron); `codec=lzav` remains selectable via module param.
+- **8-class `kmem_cache` slab pool** (`256 / 512 / 768 / 1024 / 1536 / 2048 / 3072 / 4096 B`) instead of power-of-2 `kmalloc()`.
+- **Honest slab accounting** (`alloc_bytes` + `real_ratio_x100`) alongside payload `compr_bytes` + `ratio_x100`.
+- **1-word zero-page guard** skips the 4 KB `memchr_inv` scan on `>99%` of non-zero pages.
+
+### KVM Swap Stress Shootout (`vm/test_hybmem_blk_kvm.sh`, 2 vCPU, `320 MiB` VM)
+
+| Metric | `hybmem_blk` v1 (`lzav` + `kmalloc`) | **`hybmem_blk` v2 (`lz4` + 8-class slab)** |
+| :--- | :---: | :---: |
+| **Raw `libc.so.6` (1 MiB)** | `1.30×` payload | **`1.36×` payload / `1.14×` real slab** |
+| **Swap stress (`280 MiB` verified)** | `2.93×` payload | **`3.00×` payload / `2.80×` real slab** |
+| **Slab overhead vs payload** | unmeasured (power-of-2) | **only `+7.0%`** (`97.0 MB → 103.8 MB`) |
+| **Tier split (`71,168` pages)** | `bz=34,457` · `lzav=20,398` · `raw=15,801` | **`bz=34,697` · `lz4=19,126` · `raw=17,345`** |
+| **`alloc_fails` / `dmesg`** | `0` / clean (`3.5s` uptime) | **`0` / clean (`3.7s` uptime)** |
+
+### Real Desktop Results (Intel Celeron N4020, 3.6 GiB RAM, Linux 7.0)
+- **Live `1,800 MiB` swap benchmark (`scripts/bench_hybmem_live 1800`, v1 `lzav`):**
+  - Swap-out fill: `5.95 s` (**`302.4 MiB/s`**) · Swap-in verify: `6.47 s` (**`278.3 MiB/s`**), **`0` errors**
+  - Peak `/dev/hybmem0`: `321,461` pages (`1,255.7 MiB → 434.7 MiB`, **`2.88×`**), `lzav=187,286`, `bz=100,562`, `raw=33,018`, `zero=595`, **`alloc_fails=0`**, `zram0=0B`, `/swapfile=0B`
+  - Auto-discard on `free()`: `524,287 → 778,239` (**`+253,952` pages / `992 MiB` reclaimed**)
+- **Real React Native `0.84.1` `arm64-v8a` release build (`v1` lifetime vs stock `zram0 lz4`):**
+  - `/dev/hybmem0` (`v1`, prio `110`): **`3,358,196` reads**, **`2,215,388` writes**, **`2.50×`** payload (`bz=86,879`, `lzav=419,349`, `raw=14,080`, `zero=543`), **`alloc_fails=0`**
+  - `/dev/zram0` (`lz4`, prio `100`): **`2.53×`** real RAM on the same dense JVM/Gradle bytecode heap (and lower CPU overhead under heavy 2-core swap churn, motivating the `v2` switch to `codec=lz4`).
+
+### Helper Scripts (`scripts/`)
+```bash
+sudo ./scripts/setup_3tier_swap.sh apply   # 2G hybmem0 (prio 110, discard) + 4G zram0 (lz4) + 2G /swapfile
+./scripts/setup_3tier_swap.sh status       # Live tier breakdown, alloc_bytes, discards, RAM
+sudo ./scripts/setup_3tier_swap.sh revert  # Remove hybmem0, restore 4G /swapfile
+sudo ./scripts/tune_celeron.sh apply       # lz4 zram + performance governor + SSD scheduler none
+gcc -O2 -o scripts/bench_hybmem_live scripts/bench_hybmem_live.c && ./scripts/bench_hybmem_live 1800
+sudo ./scripts/enable_boot.sh enable       # Optional non-blocking systemd oneshot at boot
+```
+
 ## End-to-End Automated Verification
 ```bash
-./vm/hard_test_vm.sh   # Clean build + tests + ASan/UBSan + 31-file corpora + eviction + KVM shootout (38s, ALL PASSED)
+./vm/hard_test_vm.sh           # Clean build + tests + ASan/UBSan + 31-file corpora + eviction + KVM shootout (38s, ALL PASSED)
+./vm/test_hybmem_blk_kvm.sh    # 2-vCPU KVM mkswap + swapon + 280 MiB swap stress + byte-for-byte check
 ```
 
 ## Contributing

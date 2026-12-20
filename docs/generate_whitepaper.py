@@ -273,7 +273,7 @@ def header_footer(canvas, doc):
         canvas.line(0.6 * inch, h - 0.55 * inch, w - 0.6 * inch, h - 0.55 * inch)
         canvas.setFont("Helvetica-Bold", 7.5)
         canvas.setFillColor(RL_NAVY)
-        canvas.drawString(0.6 * inch, h - 0.46 * inch, "MEMLAB / HYBMEM v7.0")
+        canvas.drawString(0.6 * inch, h - 0.46 * inch, "STRATUM / HYBMEM v7.4")
         canvas.setFont("Helvetica", 7.5)
         canvas.setFillColor(RL_MUTED)
         canvas.drawRightString(w - 0.6 * inch, h - 0.46 * inch, "Technical Benchmark & Engineering Report")
@@ -282,7 +282,7 @@ def header_footer(canvas, doc):
     canvas.line(0.6 * inch, 0.5 * inch, w - 0.6 * inch, 0.5 * inch)
     canvas.setFont("Helvetica", 7.5)
     canvas.setFillColor(RL_MUTED)
-    canvas.drawString(0.6 * inch, 0.34 * inch, "MIT (userspace / ublk / NBD)  |  GPL-2.0 (kmodule/*.c)  |  Tag: v7.0 (893aa8c)")
+    canvas.drawString(0.6 * inch, 0.34 * inch, "MIT (userspace / ublk / NBD)  |  GPL-2.0 (kmodule/*.c)  |  github.com/unshakensoul17/stratum (v7.4)")
     canvas.drawRightString(w - 0.6 * inch, 0.34 * inch, f"Page {doc.page}")
     canvas.restoreState()
 
@@ -297,7 +297,7 @@ def build_pdf():
         PDF_PATH, pagesize=letter,
         leftMargin=0.55 * inch, rightMargin=0.55 * inch,
         topMargin=0.62 * inch, bottomMargin=0.56 * inch,
-        title="memlab / hybmem v7.0 — Technical Report & Benchmark Whitepaper",
+        title="stratum / hybmem v7.4 — Technical Report & Benchmark Whitepaper",
         author="memlab contributors",
         subject="Entropy-aware hybrid memory compression, io_uring ublk, and Linux 7.0 scomp_alg modules",
     )
@@ -346,8 +346,8 @@ def build_pdf():
     # ==================== PAGE 1: COVER & EXECUTIVE SUMMARY ====================
     banner = Table([
         [Paragraph(
-            '<font color="#93C5FD" size="8.5"><b>OPEN-SOURCE SYSTEMS ENGINEERING &amp; BENCHMARK REPORT  |  RELEASE v7.0</b></font><br/><br/>'
-            '<font color="#FFFFFF" size="21"><b>memlab / hybmem</b></font><br/>'
+            '<font color="#93C5FD" size="8.5"><b>OPEN-SOURCE SYSTEMS ENGINEERING &amp; BENCHMARK REPORT  |  RELEASE v7.4 (STRATUM)</b></font><br/><br/>'
+            '<font color="#FFFFFF" size="21"><b>stratum / hybmem</b></font><br/>'
             '<font color="#E2E8F0" size="11.5">First-Principles Entropy-Aware Hybrid Memory Compression Engine,<br/>'
             'Zero-Dependency Linux 7.0 <b>ublk (io_uring)</b> Daemon &amp; Kernel <b>scomp_alg</b> Modules</font>',
             ParagraphStyle("Banner", fontName="Helvetica", leading=16)
@@ -415,7 +415,7 @@ def build_pdf():
         ["Storage (O_DIRECT)", "Micron 1300 256 GB SATA SSD (MTFDDAK256TDL)"],
         ["OS / Kernel", "Linux 7.0.0-28-generic (x86_64, GCC 13.3.0, hardware KVM enabled)"],
         ["Live Host zram Baseline", "lz4 (10G): 390.9 MiB orig -> 143.5 MiB compr -> 198.9 MiB real RAM (+38.6% bloat, 9,524 huge pages)"],
-        ["Git Tag / Licenses", "v7.0 (commit 893aa8c)  |  MIT (userspace/ublk/NBD) & GPL-2.0 (kmodule/*.c)"],
+        ["Repository / Licenses", "github.com/unshakensoul17/stratum (v7.4)  |  MIT (userspace/ublk/NBD) & GPL-2.0 (kmodule/*.c)"],
     ]
     story.append(make_table(hw_data, [1.85 * inch, 5.45 * inch], align_right_from=2))
     story.append(Spacer(1, 10))
@@ -695,12 +695,82 @@ def build_pdf():
         "# 3. Live Linux 7.0 ublk ext4 + 56 MB PDF dedup + SHA-256 test (zero liburing dependency)<br/>"
         "DEV_ID=1 ./vm/test_ublk_dedup.sh<br/><br/>"
         "# 4. Verify stock zram.ko backend list vs /proc/crypto hybmem modules inside KVM<br/>"
-        "./vm/test_zram_kvm.sh",
+        "./vm/test_zram_kvm.sh<br/><br/>"
+        "# 5. Standalone blk-mq kernel swap test (2-vCPU KVM, mkswap + swapon + 280 MiB verify)<br/>"
+        "./vm/test_hybmem_blk_kvm.sh",
+        s_code
+    ))
+    story.append(PageBreak())
+
+    # ==================== PAGE 7: STANDALONE BLK-MQ SWAP DRIVER (v7.2-v7.4) ====================
+    story.append(Paragraph("8. Standalone Linux 7.0 blk-mq Swap Driver (hybmem_blk.ko, v7.2-v7.4)", s_h1))
+    story.append(Paragraph(
+        "Because stock Linux 7.0 <i>zram.ko</i> restricts <i>comp_algorithm</i> to a hardcoded list, "
+        "<b>stratum v7.2-v7.4</b> adds an out-of-tree standalone <b>blk-mq</b> swap/block driver exposing "
+        "<b>/dev/hybmem0</b> with zero kernel patches, 64 striped slot mutexes, full <i>REQ_OP_DISCARD</i>, "
+        "deadlock-safe non-blocking allocation under <i>ctx-&gt;lock</i>, and live sysfs telemetry at "
+        "<i>/sys/kernel/hybmem/stats</i>.",
+        s_body
+    ))
+    story.append(Paragraph("KVM Swap Stress Comparison (2 vCPU, 320 MiB VM, 280 MiB Mixed Anonymous RAM)", s_h2))
+    blk_tbl = [
+        ["Metric", "hybmem_blk v1 (lzav + kmalloc)", "hybmem_blk v2 (lz4 + 8-class slab)"],
+        ["Raw libc.so.6 (1 MiB)", "1.30x payload", "1.36x payload / 1.14x real slab"],
+        ["Swap stress (280 MiB verified)", "2.93x payload", "3.00x payload / 2.80x real slab"],
+        ["Slab overhead vs payload", "unmeasured (power-of-2 kmalloc)", "+7.0% (97.0 MB -> 103.8 MB)"],
+        ["Zero-page check", "4 KB memchr_inv on every page", "1-word fast guard (>99% skip)"],
+        ["Tier split (71,168 pages)", "bz=34,457 | lzav=20,398 | raw=15,801", "bz=34,697 | lz4=19,126 | raw=17,345"],
+        ["alloc_fails / dmesg / uptime", "0 / clean / 3.5s", "0 / clean / 3.7s"],
+    ]
+    story.append(make_table(blk_tbl, [2.15 * inch, 2.55 * inch, 2.6 * inch], align_right_from=3))
+    story.append(Spacer(1, 8))
+
+    story.append(Paragraph("Real Desktop Measurements (Intel Celeron N4020, 3.6 GiB RAM, Linux 7.0)", s_h2))
+    desk_tbl = [
+        ["Live Workload", "Measured Result", "Honest Finding"],
+        [Paragraph("1,800 MiB bench_hybmem_live (v1)", s_cell_b),
+         Paragraph("Fill 302.4 MiB/s (5.95s) | Verify 278.3 MiB/s (6.47s) | 0 errors", s_cell),
+         Paragraph("Peak 321,461 pgs: 1,255.7 -> 434.7 MiB (2.88x). +992 MiB auto-discarded on free().", s_cell)],
+        [Paragraph("RN 0.84.1 release build (v1 life)", s_cell_b),
+         Paragraph("3,358,196 reads | 2,215,388 writes | 2.50x | alloc_fails=0", s_cell),
+         Paragraph("bz=86,879 | lzav=419,349 | raw=14,080 | zero=543. Zero /swapfile spillover.", s_cell)],
+        [Paragraph("Same build: stock zram0 (lz4)", s_cell_b),
+         Paragraph("2.53x real RAM (zsmalloc) | lower CPU churn", s_cell),
+         Paragraph("Motivated v2 switch from LZAV (26.6 us C) to kernel LZ4 (~12 us C).", s_cell)],
+    ]
+    story.append(make_table(desk_tbl, [2.0 * inch, 2.65 * inch, 2.65 * inch], align_right_from=3))
+    story.append(Spacer(1, 8))
+
+    story.append(Paragraph("Additional v7.2-v7.4 Bug Postmortems", s_h2))
+    blk_bugs = [
+        ["Bug Discovered", "Root Cause & Fix", "Caught By"],
+        [Paragraph("ctx-&gt;lock + GFP_NOIO deadlock", s_cell_b),
+         Paragraph("Blocking kmalloc(GFP_NOIO) while holding ctx-&gt;lock stalled kswapd during heavy swap-out. Fixed via non-blocking GFP_ATOMIC fast path and unlocking before fallback alloc.", s_cell),
+         Paragraph("2-vCPU KVM VM", s_cell)],
+        [Paragraph("SLAB_RECLAIM_ACCOUNT hang", s_cell_b),
+         Paragraph("Marking 8-class kmem_cache swap payload pools reclaimable caused low-RAM stalls. Changed flags to 0 (swap payloads are pinned, not reclaimable slab).", s_cell),
+         Paragraph("2-vCPU KVM VM", s_cell)],
+        [Paragraph("lsmod | grep -q SIGPIPE", s_cell_b),
+         Paragraph("With set -euo pipefail, grep -q closed the pipe early and sent SIGPIPE to lsmod, skipping rmmod hybmem_blk. Replaced with /sys/module/hybmem_blk check.", s_cell),
+         Paragraph("Live Host Reload", s_cell)],
+    ]
+    story.append(make_table(blk_bugs, [1.8 * inch, 4.1 * inch, 1.4 * inch], align_right_from=3))
+    story.append(Spacer(1, 8))
+
+    story.append(Paragraph("Live 3-Tier Swap &amp; Reproducibility Scripts (scripts/)", s_h2))
+    story.append(Spacer(1, 8))
+    story.append(Paragraph(
+        "# Apply 2G hybmem0 (v2 lz4, prio 110, discard) + 4G zram0 (lz4) + 2G /swapfile<br/>"
+        "sudo ./scripts/setup_3tier_swap.sh apply   # status | revert<br/><br/>"
+        "# Run 1,800 MiB real anonymous-RAM swap-out/in verification on host<br/>"
+        "gcc -O2 -o scripts/bench_hybmem_live scripts/bench_hybmem_live.c &amp;&amp; ./scripts/bench_hybmem_live 1800<br/><br/>"
+        "# Optional non-blocking systemd oneshot service at boot (safe on kernel upgrades)<br/>"
+        "sudo ./scripts/enable_boot.sh enable       # disable | status",
         s_code
     ))
     story.append(Spacer(1, 6))
     story.append(Paragraph(
-        "<i>Generated automatically from verified memlab v7.0 artifacts via docs/generate_whitepaper.py "
+        "<i>Generated automatically from verified stratum v7.4 artifacts via docs/generate_whitepaper.py "
         "(Matplotlib 300 DPI + ReportLab Platypus). Third-party references: LZAV 7.2 (avaneev/lzav), "
         "SIEVE (NSDI'24), S3-FIFO (SOSP'23), Ariadne (arXiv:2502.12826), ACEAPEX (arXiv:2609.16731).</i>",
         s_small
