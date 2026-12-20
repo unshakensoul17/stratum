@@ -201,8 +201,6 @@ struct hybmem_pool {
     dedup_ent_t *dedup;
     size_t       dedup_cap;
     size_t       dedup_tombstones;
-    uint32_t     dedup_miss_streak;
-    uint32_t     dedup_sample_ctr;
 
     ZSTD_CCtx  *cctx;
     ZSTD_DCtx  *dctx;
@@ -742,26 +740,20 @@ int hybmem_put_page(hybmem_pool_t *pool, size_t page_id, const uint8_t *src4k) {
         return 0;
     }
 
-    /* Tier 0b: Adaptive same-page deduplication
-     * When streaming unique data (64+ consecutive misses), sample 1-in-8 pages
-     * and skip hashing/table pollution on non-sampled pages! */
-    int do_dedup = (pool->dedup_miss_streak < 64) || ((pool->dedup_sample_ctr++ & 7) == 0);
-    uint64_t h = 0;
-    if (do_dedup) {
-        h = hash_page(src4k);
-        int32_t dup_id = dedup_lookup(pool, h, src4k);
-        if (dup_id >= 0) {
-            pool->dedup_miss_streak = 0;
-            pool->objs[dup_id].refcount++;
-            s->mode = HYBMEM_MODE_DEDUP;
-            s->obj_id = dup_id;
-            pool->stats.live_pages++;
-            pool->stats.count_dedup++;
-            pool->stats.total_put_ns += (now_ns() - t0);
-            pool->stats.puts++;
-            return 0;
-        }
-        if (pool->dedup_miss_streak < 64) pool->dedup_miss_streak++;
+    /* Tier 0b: Exact SSE4.2 CRC32C same-page deduplication (0 extra bytes).
+     * Hardware CRC32C costs ~20ns/page and avoids missing duplicate bursts
+     * after long unique streams (e.g. copying two identical 56MB files). */
+    uint64_t h = hash_page(src4k);
+    int32_t dup_id = dedup_lookup(pool, h, src4k);
+    if (dup_id >= 0) {
+        pool->objs[dup_id].refcount++;
+        s->mode = HYBMEM_MODE_DEDUP;
+        s->obj_id = dup_id;
+        pool->stats.live_pages++;
+        pool->stats.count_dedup++;
+        pool->stats.total_put_ns += (now_ns() - t0);
+        pool->stats.puts++;
+        return 0;
     }
 
     /* Allocate object slot */
@@ -850,7 +842,7 @@ int hybmem_put_page(hybmem_pool_t *pool, size_t page_id, const uint8_t *src4k) {
     obj->slab_idx = slab_idx;
     obj->spill_off = 0;
 
-    if (do_dedup) dedup_insert(pool, h, obj_id);
+    dedup_insert(pool, h, obj_id);
 
     s->mode = mode;
     s->obj_id = obj_id;
