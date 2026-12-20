@@ -1,0 +1,73 @@
+# memlab / hybmem — Hybrid Entropy-Aware Compressed Memory Engine (v0.1)
+
+First-principles compressed memory pool (`libhybmem.a`), native Linux **NBD block device** (`hybmem-nbd`), and **Linux 7.0 `scomp_alg` kernel module prototype** (`kmodule/hybmem_comp.ko`) — designed and benchmarked on low-power hardware (**Intel Celeron N4020 @ 1.10 GHz + Micron 1300 SATA SSD**).
+
+## Architecture (Per 4 KB Page)
+1. **Tier 0a — Zero Page**: `0` bytes stored.
+2. **Tier 0b — Refcounted Same-Page Dedup**: `0` extra bytes stored (automatic tombstone compaction via `dedup_rehash`).
+3. **Tier 1 — `EntropyGate` (256B probe)**: 4 × 64-byte stripe presence bitmap (`>= 150` distinct bytes → instant raw bypass).
+   - Measured ROC knee on real 48 MiB corpus (`libc.so.6`, `python3`, PDF, JSON, pointer tables): **99.2%** true bypass, **0.02%** false bypass.
+4. **Tier 2 — `BaseZero` (2-bit BDI + Zero + `int16` delta)**: silicon-friendly, zero hash tables.
+   - Measured standalone: **2,080 MB/s** compress, **2,653 MB/s** decompress, **609 ns p50 / 2,131 ns p99**.
+5. **Tier 3 — `zstd (fast=2)`**: fallback only for genuinely dense, compressible pages.
+6. **Optional Zero-`malloc` Slab Arena (`--arena-mb`)**: pre-allocated 4-class free-list (`10%×512B, 15%×1024B, 15%×2048B, 60%×4096B`). Zero heap allocations in the hot path.
+7. **Optional Cold-SSD Spill Tier (`--spill-file --ram-budget-mb`)**: entropy-aware eviction (incompressible `RAW` pages spill first) into **256 KB sequential coalesced flushes** with **O(1) 4 KB slot free-list reclamation** (bounded disk usage).
+
+## Benchmark Results (48 MiB Real Mixed Corpus, Celeron N4020)
+
+| Engine | Ratio | PUT Speed | PUT p50 | Rand GET p50 | Rand GET p99 |
+|---|---:|---:|---:|---:|---:|
+| `zstd-1` (4 KB `zram`-style) | 1.98× | 146 MB/s | 22.8 µs | 11.8 µs | 36.7 µs |
+| `zstd fast=2` (4 KB `zram`-style) | 1.72× | 231 MB/s | 15.3 µs | 3.08 µs | 24.8 µs |
+| **`HYBMEM` (in-RAM)** | **3.11×** | **413 MB/s (2.8×)** | **4.42 µs** | **1.31 µs (9.0×)** | **17.1 µs** |
+| **`HYBMEM` (12 MiB cap + 256 KB SSD spill)** | **4.42×** | **470 MB/s (3.2×)** | **2.67 µs** | **1.62 µs** | **18.4 µs** |
+
+**Verified live on Linux `ext4 → /dev/nbd0 → hybmem-nbd`:**
+- `144.4 MiB → 60.14 MiB` (**2.40×** effective ratio, `71.5 MiB` RSS, `0.1%` CPU), `sha256sum` exact match across two copies of a 56 MB PDF + `libc.so.6` + `python3`.
+
+## Build & Verify (No `sudo` needed)
+```bash
+sudo apt install build-essential libzstd-dev   # if missing
+make clean && make all test
+./bench_vs_zram
+```
+
+## Testing Plan (Safe → Deep)
+
+### Stage 1: Unprivileged Self-Test (Always First)
+```bash
+./test_hybmem           # 8,192 pages, dedup isolation, 25k churn, spill reclamation, zero-malloc arena
+./hybmem-nbd --selftest # NBD wire protocol: WRITE/READ/RMW/FLUSH/TRIM/DEDUP/DISC
+```
+
+### Stage 2: Live `/dev/nbd0` Filesystem on Your Laptop (Zero Kernel-Panic Risk)
+```bash
+sudo modprobe nbd
+sudo ./hybmem-nbd --dev /dev/nbd0 --size-mb 512 --arena-mb 128 --spill-file /var/tmp/hybmem.spill --ram-budget-mb 64
+```
+In Terminal 2:
+```bash
+sudo mkfs.ext4 /dev/nbd0
+sudo mkdir -p /mnt/hybmem
+sudo mount /dev/nbd0 /mnt/hybmem
+# Copy files, compile code, delete files, then inspect live stats (does NOT disconnect):
+sudo kill -USR1 $(pidof hybmem-nbd)
+```
+Clean up: `sudo umount /mnt/hybmem`, then `Ctrl+C` in Terminal 1.
+
+### Stage 3: Kernel Module Prototype (`kmodule/hybmem_comp.ko`) — VM Only!
+Build against your kernel headers:
+```bash
+make -C kmodule
+```
+**Always test inside a disposable VM (QEMU/KVM/VirtualBox), never on your daily laptop first:**
+```bash
+sudo insmod kmodule/hybmem_comp.ko
+grep hybmem_bz /proc/crypto
+# Test registering zram with hybmem_bz inside the VM:
+sudo modprobe zram && echo hybmem_bz | sudo tee /sys/block/zram0/comp_algorithm
+```
+
+## License
+- Userspace library, NBD daemon, and benchmarks: **MIT** (`LICENSE`)
+- Kernel module (`kmodule/hybmem_comp.c`): **GPL-2.0**
