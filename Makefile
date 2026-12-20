@@ -4,7 +4,7 @@ LDFLAGS := -lzstd -lpthread
 
 .PHONY: all test clean
 
-all: libhybmem.a test_hybmem test_sharded hybmem-nbd bench_vs_zram bench_silesia
+all: libhybmem.a test_hybmem test_sharded hybmem-nbd bench_vs_zram bench_silesia bench_superpage
 
 hybmem.o: hybmem.c hybmem.h
 	$(CC) $(CFLAGS) -c hybmem.c -o hybmem.o
@@ -30,10 +30,13 @@ bench_vs_zram: bench_vs_zram.c libhybmem.a hybmem.h
 bench_silesia: bench_silesia.c libhybmem.a hybmem.h
 	$(CC) $(CFLAGS) bench_silesia.c libhybmem.a -lzstd -lz -lpthread -o bench_silesia
 
+bench_superpage: bench_superpage.c
+	$(CC) $(CFLAGS) bench_superpage.c -lzstd -o bench_superpage
+
 test: test_hybmem test_sharded hybmem-nbd
 	./test_hybmem
 	./test_sharded
 	./hybmem-nbd --selftest
 
 clean:
-	rm -f *.o libhybmem.a test_hybmem test_sharded hybmem-nbd bench_vs_zram bench_silesia
+	rm -f *.o libhybmem.a test_hybmem test_sharded hybmem-nbd bench_vs_zram bench_silesia bench_superpage
