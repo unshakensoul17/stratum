@@ -194,8 +194,12 @@ static int serve_nbd_socket(int sock, hybmem_pool_t *pool, uint64_t dev_bytes) {
                         break;
                     }
                 } else {
-                    if (hybmem_get_page(pool, pg, page_buf) != 0) {
+                    int rc = hybmem_read_page(pool, pg, page_buf);
+                    if (rc == -ENOENT) {
                         memset(page_buf, 0, HYBMEM_PAGE_SIZE);
+                    } else if (rc != 0) {
+                        rep.error = htonl(EIO);
+                        break;
                     }
                     memcpy(page_buf + pg_off, io_buf + off, chunk);
                     if (hybmem_put_page(pool, pg, page_buf) != 0) {
@@ -220,8 +224,12 @@ static int serve_nbd_socket(int sock, hybmem_pool_t *pool, uint64_t dev_bytes) {
                 size_t chunk = HYBMEM_PAGE_SIZE - pg_off;
                 if (chunk > rem) chunk = rem;
 
-                if (hybmem_get_page(pool, pg, page_buf) != 0) {
+                int rc = hybmem_read_page(pool, pg, page_buf);
+                if (rc == -ENOENT) {
                     memset(page_buf, 0, HYBMEM_PAGE_SIZE);
+                } else if (rc != 0) {
+                    rep.error = htonl(EIO);
+                    break;
                 }
                 memcpy(io_buf + off, page_buf + pg_off, chunk);
                 pos += chunk;
@@ -230,7 +238,7 @@ static int serve_nbd_socket(int sock, hybmem_pool_t *pool, uint64_t dev_bytes) {
             }
             pthread_mutex_unlock(&g_pool_mu);
             if (write_all(sock, &rep, sizeof(rep)) != 0) break;
-            if (len > 0 && write_all(sock, io_buf, len) != 0) break;
+            if (rep.error == 0 && len > 0 && write_all(sock, io_buf, len) != 0) break;
         } else if (type == NBD_CMD_TRIM) {
             uint64_t start_pg = (from + HYBMEM_PAGE_SIZE - 1) / HYBMEM_PAGE_SIZE;
             uint64_t end_pg   = (from + len) / HYBMEM_PAGE_SIZE;

@@ -173,8 +173,8 @@ static int backend_put(hyb_backend_t *b, size_t pg, const uint8_t *src4k) {
 }
 
 static int backend_get(hyb_backend_t *b, size_t pg, uint8_t *dst4k) {
-    return b->use_shards ? hybmem_shard_get_page(b->sharded, pg, dst4k)
-                         : hybmem_get_page(b->single, pg, dst4k);
+    return b->use_shards ? hybmem_shard_read_page(b->sharded, pg, dst4k)
+                         : hybmem_read_page(b->single, pg, dst4k);
 }
 
 static int backend_free(hyb_backend_t *b, size_t pg) {
@@ -252,7 +252,9 @@ static int hybmem_handle_io(hyb_backend_t *b, uint8_t op,
             if (pg_off == 0 && chunk == HYBMEM_PAGE_SIZE) {
                 if (backend_put(b, pg, buf + off) != 0) return -EIO;
             } else {
-                if (backend_get(b, pg, page_buf) != 0) memset(page_buf, 0, HYBMEM_PAGE_SIZE);
+                int rc = backend_get(b, pg, page_buf);
+                if (rc == -ENOENT) memset(page_buf, 0, HYBMEM_PAGE_SIZE);
+                else if (rc != 0) return -EIO;
                 memcpy(page_buf + pg_off, buf + off, chunk);
                 if (backend_put(b, pg, page_buf) != 0) return -EIO;
             }
@@ -268,7 +270,9 @@ static int hybmem_handle_io(hyb_backend_t *b, uint8_t op,
             size_t pg_off = (size_t)(pos % HYBMEM_PAGE_SIZE);
             size_t chunk = HYBMEM_PAGE_SIZE - pg_off;
             if (chunk > rem) chunk = rem;
-            if (backend_get(b, pg, page_buf) != 0) memset(page_buf, 0, HYBMEM_PAGE_SIZE);
+            int rc = backend_get(b, pg, page_buf);
+            if (rc == -ENOENT) memset(page_buf, 0, HYBMEM_PAGE_SIZE);
+            else if (rc != 0) return -EIO;
             memcpy(buf + off, page_buf + pg_off, chunk);
             pos += chunk; off += (uint32_t)chunk; rem -= (uint32_t)chunk;
         }
@@ -278,16 +282,7 @@ static int hybmem_handle_io(hyb_backend_t *b, uint8_t op,
 }
 
 static int run_selftest(void) {
-    /* 1. Verify raw io_uring SQE128 + default ring creation works on this kernel */
-    struct raw_ring r;
-    int rc = ring_init(&r, 16, IORING_SETUP_SQE128);
-    if (rc != 0) {
-        fprintf(stderr, "hybmem-ublk selftest: io_uring_setup(SQE128) failed: %s\n", strerror(-rc));
-        return 1;
-    }
-    ring_destroy(&r);
-
-    /* 2. Verify ublk op dispatcher on BOTH single and 4-shard pools */
+    /* Verify ublk op dispatcher on BOTH single and 4-shard pools */
     const uint64_t dev_bytes = 16ULL * 1024 * 1024;
     for (int mode = 0; mode < 2; mode++) {
         hyb_backend_t b = {0};
@@ -322,7 +317,15 @@ static int run_selftest(void) {
         free(wbuf); free(rbuf);
         backend_destroy(&b);
     }
-    printf("hybmem-ublk selftest: raw io_uring(SQE128) + ublk OP dispatch (single + 4-shard) PASSED\n");
+    puts("hybmem-ublk selftest: dispatcher (single + 4-shard) PASSED");
+    struct raw_ring ring;
+    int rc = ring_init(&ring, 16, IORING_SETUP_SQE128);
+    if (rc != 0) {
+        fprintf(stderr, "hybmem-ublk selftest: io_uring_setup(SQE128): %s\n", strerror(-rc));
+        return rc == -EPERM || rc == -ENOSYS ? 77 : 1;
+    }
+    ring_destroy(&ring);
+    puts("hybmem-ublk selftest: raw io_uring(SQE128) PASSED");
     return 0;
 }
 

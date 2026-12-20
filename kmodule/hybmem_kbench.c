@@ -78,12 +78,12 @@ static int bench_one_algo(const char *algo, u8 *dst, u8 *chk)
 	struct scatterlist sg_src, sg_dst, sg_chk;
 	u64 grand_in = 0, grand_out = 0, grand_cns = 0, grand_dns = 0, grand_pg = 0;
 	u64 grand_raw = 0;
-	int fi;
+	int fi, result = 0;
 
 	tfm = crypto_alloc_acomp(algo, 0, 0);
 	if (IS_ERR(tfm)) {
-		pr_info("hybmem_kbench: SKIP algo='%s' (err=%ld)\n", algo, PTR_ERR(tfm));
-		return 0;
+		pr_err("hybmem_kbench: missing algo='%s' (err=%ld)\n", algo, PTR_ERR(tfm));
+		return PTR_ERR(tfm);
 	}
 	req = acomp_request_alloc(tfm);
 	if (!req) {
@@ -106,7 +106,8 @@ static int bench_one_algo(const char *algo, u8 *dst, u8 *chk)
 			u64 t0, t1;
 			int ret;
 
-			sg_init_one(&sg_src, src, KB_PAGE_SIZE);
+			sg_init_table(&sg_src, 1);
+			sg_set_page(&sg_src, vmalloc_to_page(src), KB_PAGE_SIZE, offset_in_page(src));
 			sg_init_one(&sg_dst, dst, dlen);
 			acomp_request_set_params(req, &sg_src, &sg_dst, KB_PAGE_SIZE, dlen);
 
@@ -124,7 +125,8 @@ static int bench_one_algo(const char *algo, u8 *dst, u8 *chk)
 			if (ret) {
 				pr_err("hybmem_kbench: %s compress err=%d file=%s\n",
 				       algo, ret, cf->name);
-				break;
+				result = ret;
+				goto out;
 			}
 			dlen = req->dlen;
 			total_in += KB_PAGE_SIZE;
@@ -141,7 +143,8 @@ static int bench_one_algo(const char *algo, u8 *dst, u8 *chk)
 			    memcmp(src, chk, KB_PAGE_SIZE) != 0) {
 				pr_err("hybmem_kbench: %s verify FAIL file=%s pg=%zu\n",
 				       algo, cf->name, i);
-				break;
+				result = ret ? ret : -EIO;
+				goto out;
 			}
 			decomp_ns += (t1 - t0);
 		}
@@ -175,16 +178,17 @@ static int bench_one_algo(const char *algo, u8 *dst, u8 *chk)
 			algo, grand_pg, rx100 / 100, rx100 % 100, avg_c, avg_d);
 	}
 
+out:
 	acomp_request_free(req);
 	crypto_free_acomp(tfm);
-	return 0;
+	return result;
 }
 
 static int __init hybmem_kbench_init(void)
 {
 	static const char *const algos[5] = { "hybmem_lzav", "hybmem_hybrid", "hybmem_bz", "lz4", "zstd" };
 	u8 *dst, *chk;
-	int i, loaded = 0;
+	int i, loaded = 0, result = 0;
 
 	dst = kmalloc(KB_PAGE_SIZE + 1024, GFP_KERNEL);
 	chk = kmalloc(KB_PAGE_SIZE, GFP_KERNEL);
@@ -202,15 +206,23 @@ static int __init hybmem_kbench_init(void)
 	}
 
 	pr_info("hybmem_kbench: === REAL-CORPUS LINUX 7.0 SHOOTOUT (%d files loaded) ===\n", loaded);
-	for (i = 0; i < 5; i++)
-		bench_one_algo(algos[i], dst, chk);
+	if (!loaded) {
+		result = -ENOENT;
+		goto cleanup;
+	}
+	for (i = 0; i < ARRAY_SIZE(algos); i++) {
+		result = bench_one_algo(algos[i], dst, chk);
+		if (result)
+			goto cleanup;
+	}
 	pr_info("hybmem_kbench: === REAL-CORPUS SHOOTOUT COMPLETE ===\n");
 
+cleanup:
 	for (i = 0; i < 4; i++)
 		vfree(g_files[i].buf);
 	kfree(chk);
 	kfree(dst);
-	return 0;
+	return result;
 }
 
 static void __exit hybmem_kbench_exit(void)

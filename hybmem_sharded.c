@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "hybmem_sharded.h"
+#include <errno.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,13 +8,13 @@
 typedef struct {
     _Alignas(64) pthread_mutex_t mu;
     hybmem_pool_t *pool;
-    size_t         max_local_pages;
 } shard_t;
 
 struct hybmem_shard_pool {
     size_t   max_pages;
     size_t   num_shards;
     size_t   mask;
+    size_t   initialized;
     shard_t *shards;
 };
 
@@ -24,9 +25,10 @@ static size_t next_pow2_sz(size_t x) {
 }
 
 hybmem_shard_pool_t *hybmem_shard_create(size_t max_pages, size_t num_shards) {
-    if (max_pages == 0 || num_shards == 0) return NULL;
-    size_t ns = next_pow2_sz(num_shards);
-    if (ns > max_pages) ns = next_pow2_sz(1);
+    if (max_pages == 0 || max_pages > INT32_MAX || !num_shards) return NULL;
+    size_t ns = num_shards > max_pages ? 1 : next_pow2_sz(num_shards);
+    if (ns > max_pages) ns = 1;
+    if (ns > SIZE_MAX / sizeof(shard_t)) return NULL;
 
     hybmem_shard_pool_t *sp = calloc(1, sizeof(*sp));
     if (!sp) return NULL;
@@ -39,8 +41,11 @@ hybmem_shard_pool_t *hybmem_shard_create(size_t max_pages, size_t num_shards) {
 
     size_t per_shard = (max_pages + ns - 1) / ns;
     for (size_t i = 0; i < ns; i++) {
-        pthread_mutex_init(&sp->shards[i].mu, NULL);
-        sp->shards[i].max_local_pages = per_shard;
+        if (pthread_mutex_init(&sp->shards[i].mu, NULL) != 0) {
+            hybmem_shard_destroy(sp);
+            return NULL;
+        }
+        sp->initialized++;
         sp->shards[i].pool = hybmem_create(per_shard);
         if (!sp->shards[i].pool) {
             hybmem_shard_destroy(sp);
@@ -53,7 +58,7 @@ hybmem_shard_pool_t *hybmem_shard_create(size_t max_pages, size_t num_shards) {
 void hybmem_shard_destroy(hybmem_shard_pool_t *sp) {
     if (!sp) return;
     if (sp->shards) {
-        for (size_t i = 0; i < sp->num_shards; i++) {
+        for (size_t i = 0; i < sp->initialized; i++) {
             hybmem_destroy(sp->shards[i].pool);
             pthread_mutex_destroy(&sp->shards[i].mu);
         }
@@ -90,15 +95,19 @@ int hybmem_shard_put_page(hybmem_shard_pool_t *sp, size_t page_id, const uint8_t
     return rc;
 }
 
-int hybmem_shard_get_page(hybmem_shard_pool_t *sp, size_t page_id, uint8_t *dst4k) {
-    if (!sp || !dst4k || page_id >= sp->max_pages) return -1;
+int hybmem_shard_read_page(hybmem_shard_pool_t *sp, size_t page_id, uint8_t *dst4k) {
+    if (!sp || !dst4k || page_id >= sp->max_pages) return -EINVAL;
     size_t s = shard_of(sp, page_id);
     size_t local = page_id / sp->num_shards;
     shard_t *sh = &sp->shards[s];
     pthread_mutex_lock(&sh->mu);
-    int rc = hybmem_get_page(sh->pool, local, dst4k);
+    int rc = hybmem_read_page(sh->pool, local, dst4k);
     pthread_mutex_unlock(&sh->mu);
     return rc;
+}
+
+int hybmem_shard_get_page(hybmem_shard_pool_t *sp, size_t page_id, uint8_t *dst4k) {
+    return hybmem_shard_read_page(sp, page_id, dst4k) == 0 ? 0 : -1;
 }
 
 int hybmem_shard_free_page(hybmem_shard_pool_t *sp, size_t page_id) {
@@ -115,6 +124,7 @@ int hybmem_shard_free_page(hybmem_shard_pool_t *sp, size_t page_id) {
 void hybmem_shard_get_stats(const hybmem_shard_pool_t *sp, hybmem_stats_t *out) {
     if (!sp || !out) return;
     memset(out, 0, sizeof(*out));
+    out->metadata_bytes = sizeof(*sp) + sp->num_shards * sizeof(shard_t);
     for (size_t i = 0; i < sp->num_shards; i++) {
         shard_t *sh = &sp->shards[i];
         hybmem_stats_t tmp;
@@ -126,11 +136,13 @@ void hybmem_shard_get_stats(const hybmem_shard_pool_t *sp, hybmem_stats_t *out) 
         out->live_pages       += tmp.live_pages;
         out->logical_bytes    += tmp.logical_bytes;
         out->stored_bytes     += tmp.stored_bytes;
+        out->metadata_bytes   += tmp.metadata_bytes;
         out->count_zero       += tmp.count_zero;
         out->count_dedup      += tmp.count_dedup;
         out->count_raw_bypass += tmp.count_raw_bypass;
         out->count_basezero   += tmp.count_basezero;
         out->count_zstd       += tmp.count_zstd;
+        out->count_lzav       += tmp.count_lzav;
         out->count_spilled    += tmp.count_spilled;
         out->spill_bytes_written += tmp.spill_bytes_written;
         out->spill_bytes_read    += tmp.spill_bytes_read;
@@ -146,6 +158,8 @@ void hybmem_shard_get_stats(const hybmem_shard_pool_t *sp, hybmem_stats_t *out) 
         out->puts                += tmp.puts;
         out->gets                += tmp.gets;
     }
+    out->total_pages = sp->max_pages;
+    out->total_ram_ratio = (double)out->logical_bytes / (out->stored_bytes + out->metadata_bytes);
     out->effective_ratio = (out->stored_bytes > 0)
         ? (double)out->logical_bytes / (double)out->stored_bytes
         : 0.0;

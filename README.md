@@ -5,6 +5,12 @@ First-principles compressed memory pool (`libhybmem.a`), zero-dependency Linux *
 > **GitHub:** https://github.com/unshakensoul17/stratum  
 > 📄 **Full technical report:** [docs/hybmem_whitepaper_v7.pdf](docs/hybmem_whitepaper_v7.pdf) (architecture, verified benchmarks, charts, bug postmortems, and honest limitations).
 
+## Reproducible research
+
+See the [research artifact and experimental protocol](research/README.md) for matched standalone codec baselines, checked public corpora, runtime ablations and raw CSV output. The v7.4 tables below describe historical runs. The research runner records its own revision, platform and input hashes.
+
+Live ublk is validated here on Linux 7.0; Debian Linux 6.12 can stall while the synchronous device-start command waits on a partition scan. An unprivileged self-test can still verify dispatcher behavior when Cloud policy disables `io_uring`.
+
 ## Architecture (Per 4 KB Page)
 1. **Tier 0a — Zero Page**: `0` bytes stored.
 2. **Tier 0b — Exact SSE4.2 CRC32C Same-Page Dedup**: `0` extra bytes stored (hardware CRC32C + full 4 KB `memcmp` verification + automatic tombstone compaction via `dedup_rehash`).

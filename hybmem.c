@@ -1,7 +1,11 @@
 #define _GNU_SOURCE
 #include "hybmem.h"
+#include "hybmem_entropy.h"
 #include "lzav.h"
+#include <errno.h>
 #include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -23,20 +27,25 @@ static inline uint64_t now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
+static inline uint64_t load_word(const uint8_t *page, size_t index) {
+    uint64_t value;
+    memcpy(&value, page + index * sizeof(value), sizeof(value));
+    return value;
+}
+
 static inline uint64_t hash_page(const uint8_t *p) {
-    const uint64_t *w = (const uint64_t *)p;
 #ifdef __SSE4_2__
     uint64_t h0 = 0x9e3779b97f4a7c15ULL;
     uint64_t h1 = 0xbf58476d1ce4e5b9ULL;
     for (int i = 0; i < WORDS_PER_PAGE; i += 16) {
-        h0 = _mm_crc32_u64(h0, w[i]);
-        h1 = _mm_crc32_u64(h1, w[i + 8]);
+        h0 = _mm_crc32_u64(h0, load_word(p, i));
+        h1 = _mm_crc32_u64(h1, load_word(p, i + 8));
     }
     return (h0 << 32) ^ h1 ^ (h0 * 0x94d049bb133111ebULL);
 #else
     uint64_t h = 0x9e3779b97f4a7c15ULL;
     for (int i = 0; i < WORDS_PER_PAGE; i += 16) {
-        h ^= w[i] ^ (w[i + 4] << 11) ^ (w[i + 8] >> 7) ^ w[i + 12];
+        h ^= load_word(p, i) ^ (load_word(p, i + 4) << 11) ^ (load_word(p, i + 8) >> 7) ^ load_word(p, i + 12);
         h *= 0xbf58476d1ce4e5b9ULL;
     }
     h ^= h >> 30;
@@ -49,11 +58,10 @@ static inline uint64_t hash_page(const uint8_t *p) {
 /* Fast 64B probe: only attempt BaseZero if >= 2 zero words or >= 2 signed int16 deltas.
  * NOTE: Does NOT skip EntropyGate on ASCII headers (avoids false misses on ASCII+random pages). */
 static inline int looks_sparse_or_ptr(const uint8_t *p) {
-    const uint64_t *w = (const uint64_t *)p;
     uint64_t base = 0;
     int zeros = 0, deltas = 0;
     for (int i = 0; i < 8; i++) {
-        uint64_t v = w[i];
+        uint64_t v = load_word(p, i);
         if (v == 0) {
             zeros++;
         } else if (base == 0) {
@@ -67,40 +75,20 @@ static inline int looks_sparse_or_ptr(const uint8_t *p) {
 }
 
 static inline int page_is_all_zero(const uint8_t *p) {
-    const uint64_t *w = (const uint64_t *)p;
     for (int i = 0; i < WORDS_PER_PAGE; i += 8) {
-        if (w[i] | w[i + 1] | w[i + 2] | w[i + 3] |
-            w[i + 4] | w[i + 5] | w[i + 6] | w[i + 7])
+        if (load_word(p, i) | load_word(p, i + 1) | load_word(p, i + 2) | load_word(p, i + 3) |
+            load_word(p, i + 4) | load_word(p, i + 5) | load_word(p, i + 6) | load_word(p, i + 7))
             return 0;
     }
     return 1;
 }
 
-static inline int entropy_distinct_256(const uint8_t *p) {
-    uint64_t bm[4] = {0, 0, 0, 0};
-    static const int offsets[4] = {0, 1024, 2048, 3072};
-    for (int s = 0; s < 4; s++) {
-        const uint8_t *q = p + offsets[s];
-        for (int j = 0; j < 64; j++) {
-            uint8_t b = q[j];
-            bm[b >> 6] |= (1ULL << (b & 63));
-        }
-        if (s >= 2 &&
-            (__builtin_popcountll(bm[0]) + __builtin_popcountll(bm[1]) +
-             __builtin_popcountll(bm[2]) + __builtin_popcountll(bm[3])) >= ENTROPY_THRESHOLD) {
-            return ENTROPY_THRESHOLD;
-        }
-    }
-    return __builtin_popcountll(bm[0]) + __builtin_popcountll(bm[1]) +
-           __builtin_popcountll(bm[2]) + __builtin_popcountll(bm[3]);
-}
-
 /* ---------- BaseZero: 2-bit BDI + Zero-Mask + int16 delta ---------- */
 static size_t basezero_compress(const uint8_t *src, uint8_t *dst) {
-    const uint64_t *in = (const uint64_t *)src;
     uint64_t base = 0;
     for (int i = 0; i < WORDS_PER_PAGE; i++) {
-        if (in[i] != 0) { base = in[i]; break; }
+        base = load_word(src, i);
+        if (base != 0) break;
     }
     memcpy(dst, &base, 8);
     uint8_t *tags = dst + 8;
@@ -109,7 +97,7 @@ static size_t basezero_compress(const uint8_t *src, uint8_t *dst) {
     for (int i = 0; i < WORDS_PER_PAGE; i += 4) {
         uint8_t tbyte = 0;
         for (int k = 0; k < 4; k++) {
-            uint64_t v = in[i + k];
+            uint64_t v = load_word(src, i + k);
             uint8_t code;
             if (v == 0) {
                 code = 0;
@@ -135,34 +123,40 @@ static size_t basezero_compress(const uint8_t *src, uint8_t *dst) {
     return (size_t)(out - dst);
 }
 
-static void basezero_decompress(const uint8_t *src, uint8_t *dst) {
-    uint64_t base;
-    memcpy(&base, src, 8);
-    const uint8_t *tags = src + 8;
-    const uint8_t *in = src + 8 + 128;
-    uint64_t *out = (uint64_t *)dst;
+static int basezero_decompress(const uint8_t *src, size_t size, uint8_t *dst) {
+    const size_t header_size = sizeof(uint64_t) + WORDS_PER_PAGE / 4;
+    if (size < header_size) return -1;
 
-    for (int i = 0; i < WORDS_PER_PAGE; i += 4) {
-        uint8_t tbyte = tags[i >> 2];
-        for (int k = 0; k < 4; k++) {
-            uint8_t code = (tbyte >> (k * 2)) & 3;
-            if (code == 0) {
-                out[i + k] = 0;
-            } else if (code == 1) {
-                out[i + k] = base;
-            } else if (code == 2) {
-                int16_t d;
-                memcpy(&d, in, 2);
-                in += 2;
-                out[i + k] = base + (uint64_t)(int64_t)d;
-            } else {
-                uint64_t v;
-                memcpy(&v, in, 8);
-                in += 8;
-                out[i + k] = v;
+    uint64_t base = load_word(src, 0);
+    const uint8_t *tags = src + sizeof(base);
+    const uint8_t *in = src + header_size;
+    const uint8_t *end = src + size;
+    for (size_t i = 0; i < WORDS_PER_PAGE; i += 4) {
+        uint8_t tag = tags[i / 4];
+        for (size_t j = 0; j < 4; j++, tag >>= 2) {
+            uint64_t word = 0;
+            switch (tag & 3) {
+            case 1:
+                word = base;
+                break;
+            case 2: {
+                int16_t delta;
+                if ((size_t)(end - in) < sizeof(delta)) return -1;
+                memcpy(&delta, in, sizeof(delta));
+                in += sizeof(delta);
+                word = base + (uint64_t)(int64_t)delta;
+                break;
             }
+            case 3:
+                if ((size_t)(end - in) < sizeof(word)) return -1;
+                memcpy(&word, in, sizeof(word));
+                in += sizeof(word);
+                break;
+            }
+            memcpy(dst + (i + j) * sizeof(word), &word, sizeof(word));
         }
     }
+    return in == end ? 0 : -1;
 }
 
 /* ---------- Refcounted deduplicated block storage ---------- */
@@ -240,6 +234,7 @@ struct hybmem_pool {
     uint32_t   *hot_free;      /* stack of invalidated slots for O(1) reuse */
     size_t      hot_free_top;
 
+    unsigned disabled_features;
     hybmem_codec_t codec;      /* HYBMEM_CODEC_LZAV (default) or HYBMEM_CODEC_ZSTD */
 
     hybmem_stats_t stats;
@@ -252,16 +247,22 @@ static size_t next_pow2(size_t x) {
 }
 
 hybmem_pool_t *hybmem_create(size_t max_pages) {
-    if (max_pages == 0) return NULL;
-    hybmem_pool_t *p = calloc(1, sizeof(*p));
+    if (max_pages == 0 || max_pages > INT32_MAX ||
+        max_pages > SIZE_MAX / HYBMEM_PAGE_SIZE) return NULL;
+    size_t dedup_cap = next_pow2(max_pages * 2);
+    if (dedup_cap > SIZE_MAX / sizeof(dedup_ent_t)) return NULL;
+
+    hybmem_pool_t *p = aligned_alloc(_Alignof(hybmem_pool_t), sizeof(*p));
     if (!p) return NULL;
+    memset(p, 0, sizeof(*p));
+    p->spill_fd = -1;
 
     p->max_pages = max_pages;
     p->slots = calloc(max_pages, sizeof(hyb_slot_t));
     p->obj_cap = max_pages;
     p->objs = calloc(p->obj_cap, sizeof(hyb_obj_t));
     p->free_objs = malloc(p->obj_cap * sizeof(int32_t));
-    p->dedup_cap = next_pow2(max_pages * 2);
+    p->dedup_cap = dedup_cap;
     p->dedup = malloc(p->dedup_cap * sizeof(dedup_ent_t));
     p->cctx = ZSTD_createCCtx();
     p->dctx = ZSTD_createDCtx();
@@ -277,7 +278,6 @@ hybmem_pool_t *hybmem_create(size_t max_pages) {
     ZSTD_CCtx_setParameter(p->cctx, ZSTD_c_contentSizeFlag, 0);
     ZSTD_CCtx_setParameter(p->cctx, ZSTD_c_checksumFlag, 0);
     ZSTD_CCtx_setParameter(p->cctx, ZSTD_c_dictIDFlag, 0);
-    p->spill_fd = -1;
     p->codec = HYBMEM_CODEC_LZAV;
     p->stats.total_pages = max_pages;
     return p;
@@ -317,6 +317,7 @@ static int spill_flush(hybmem_pool_t *p) {
         ssize_t w = pwrite(p->spill_fd, p->coalesce_buf + sent,
                            p->coalesce_len - sent,
                            (off_t)(p->spill_base_off + sent));
+        if (w < 0 && errno == EINTR) continue;
         if (w <= 0) return -1;
         sent += (size_t)w;
     }
@@ -328,33 +329,39 @@ static int spill_flush(hybmem_pool_t *p) {
 }
 
 int hybmem_enable_arena(hybmem_pool_t *pool, size_t arena_bytes) {
-    if (!pool || arena_bytes < 16384) return -1;
+    if (!pool || pool->arena_enabled || arena_bytes < 16384 ||
+        arena_bytes > SIZE_MAX / 60) return -1;
     /* Split arena for realistic mixed RAM workloads: 10% 512B, 15% 1024B, 15% 2048B, 60% 4096B */
     static const uint32_t pct[HYB_NUM_CLASSES] = { 10, 15, 15, 60 };
     size_t total = 0;
     uint32_t caps[HYB_NUM_CLASSES];
     for (int c = 0; c < HYB_NUM_CLASSES; c++) {
         size_t share = (arena_bytes * pct[c]) / 100;
-        caps[c] = (uint32_t)(share / g_slab_sizes[c]);
-        if (caps[c] == 0) caps[c] = 1;
+        size_t count = share / g_slab_sizes[c];
+        if (count > UINT32_MAX) return -1;
+        caps[c] = (uint32_t)count;
         total += (size_t)caps[c] * g_slab_sizes[c];
     }
     uint8_t *buf = aligned_alloc(HYBMEM_PAGE_SIZE, (total + HYBMEM_PAGE_SIZE - 1) & ~(size_t)(HYBMEM_PAGE_SIZE - 1));
     if (!buf) return -1;
 
+    uint32_t *freelists[HYB_NUM_CLASSES];
+    for (int c = 0; c < HYB_NUM_CLASSES; c++) {
+        freelists[c] = malloc(caps[c] * sizeof(*freelists[c]));
+        if (!freelists[c]) {
+            for (int k = 0; k < c; k++) free(freelists[k]);
+            free(buf);
+            return -1;
+        }
+        for (uint32_t i = 0; i < caps[c]; i++)
+            freelists[c][i] = caps[c] - 1 - i;
+    }
+
     uint8_t *cur = buf;
     for (int c = 0; c < HYB_NUM_CLASSES; c++) {
         pool->slab_cap[c] = caps[c];
         pool->slab_base[c] = cur;
-        pool->slab_free[c] = malloc(caps[c] * sizeof(uint32_t));
-        if (!pool->slab_free[c]) {
-            for (int k = 0; k < c; k++) free(pool->slab_free[k]);
-            free(buf);
-            return -1;
-        }
-        for (uint32_t i = 0; i < caps[c]; i++) {
-            pool->slab_free[c][i] = caps[c] - 1 - i;
-        }
+        pool->slab_free[c] = freelists[c];
         pool->slab_free_top[c] = caps[c];
         cur += (size_t)caps[c] * g_slab_sizes[c];
     }
@@ -430,7 +437,11 @@ static int spill_evict_one(hybmem_pool_t *p, int prefer_raw) {
                 while (sent < obj->size) {
                     ssize_t w = pwrite(p->spill_fd, obj->data + sent,
                                        obj->size - sent, (off_t)(off + sent));
-                    if (w <= 0) return -1;
+                    if (w < 0 && errno == EINTR) continue;
+                    if (w <= 0) {
+                        p->spill_free[p->spill_free_top++] = slot;
+                        return -1;
+                    }
                     sent += (size_t)w;
                 }
                 p->stats.spill_bytes_written += obj->size;
@@ -477,15 +488,20 @@ static void maybe_evict_for_budget(hybmem_pool_t *p) {
 }
 
 int hybmem_enable_spill(hybmem_pool_t *pool, const char *spill_path, size_t ram_budget_bytes) {
-    if (!pool || !spill_path || ram_budget_bytes == 0) return -1;
-    int fd = open(spill_path, O_RDWR | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) return -1;
+    if (!pool || pool->spill_fd >= 0 || !spill_path || ram_budget_bytes == 0) return -1;
     uint8_t *cb = aligned_alloc(HYBMEM_PAGE_SIZE, SPILL_COALESCE_BYTES);
     uint32_t *fl = malloc(pool->max_pages * sizeof(uint32_t));
-    if (!cb || !fl) { free(cb); free(fl); close(fd); return -1; }
-    if (pool->spill_fd >= 0) close(pool->spill_fd);
-    free(pool->coalesce_buf);
-    free(pool->spill_free);
+    if (!cb || !fl) { free(cb); free(fl); return -1; }
+
+    int fd = open(spill_path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+    struct stat statbuf;
+    if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) != 0 || fstat(fd, &statbuf) != 0 ||
+        !S_ISREG(statbuf.st_mode) || statbuf.st_size != 0) {
+        if (fd >= 0) close(fd);
+        free(cb);
+        free(fl);
+        return -1;
+    }
     pool->spill_fd = fd;
     pool->coalesce_buf = cb;
     pool->spill_free = fl;
@@ -500,8 +516,9 @@ int hybmem_enable_spill(hybmem_pool_t *pool, const char *spill_path, size_t ram_
 }
 
 static int decode_obj(hybmem_pool_t *p, const hyb_obj_t *obj, uint8_t *dst4k) {
+    if (obj->size == 0 || obj->size > HYBMEM_PAGE_SIZE) return -1;
     const uint8_t *src = obj->data;
-    uint8_t tmp[HYBMEM_PAGE_SIZE + 512];
+    uint8_t tmp[HYBMEM_PAGE_SIZE];
     if (obj->spilled) {
         if (obj->spill_off >= p->spill_base_off &&
             obj->spill_off + obj->size <= p->spill_base_off + p->coalesce_len) {
@@ -512,6 +529,7 @@ static int decode_obj(hybmem_pool_t *p, const hyb_obj_t *obj, uint8_t *dst4k) {
             while (got < obj->size) {
                 ssize_t r = pread(p->spill_fd, tmp + got, obj->size - got,
                                   (off_t)(obj->spill_off + got));
+                if (r < 0 && errno == EINTR) continue;
                 if (r <= 0) return -1;
                 got += (size_t)r;
             }
@@ -519,12 +537,13 @@ static int decode_obj(hybmem_pool_t *p, const hyb_obj_t *obj, uint8_t *dst4k) {
             src = tmp;
         }
     }
+    if (!src) return -1;
     if (obj->mode == HYBMEM_MODE_RAW) {
+        if (obj->size != HYBMEM_PAGE_SIZE) return -1;
         memcpy(dst4k, src, HYBMEM_PAGE_SIZE);
         return 0;
     } else if (obj->mode == HYBMEM_MODE_BASEZERO) {
-        basezero_decompress(src, dst4k);
-        return 0;
+        return basezero_decompress(src, obj->size, dst4k);
     } else if (obj->mode == HYBMEM_MODE_ZSTD) {
         size_t r = ZSTD_decompressDCtx(p->dctx, dst4k, HYBMEM_PAGE_SIZE, src, obj->size);
         return (ZSTD_isError(r) || r != HYBMEM_PAGE_SIZE) ? -1 : 0;
@@ -608,7 +627,8 @@ static void release_slot(hybmem_pool_t *p, hyb_slot_t *s) {
         p->stats.count_dedup--;
         hyb_obj_t *obj = &p->objs[s->obj_id];
         if (--obj->refcount == 0) {
-            dedup_remove(p, obj->hash, s->obj_id);
+            if (!(p->disabled_features & HYBMEM_DISABLE_DEDUP))
+                dedup_remove(p, obj->hash, s->obj_id);
             if (obj->spilled) {
                 spill_reclaim_slot(p, obj->spill_off);
                 p->stats.count_spilled--;
@@ -627,7 +647,8 @@ static void release_slot(hybmem_pool_t *p, hyb_slot_t *s) {
         else if (s->mode == HYBMEM_MODE_ZSTD) p->stats.count_zstd--;
         else if (s->mode == HYBMEM_MODE_LZAV) p->stats.count_lzav--;
         if (--obj->refcount == 0) {
-            dedup_remove(p, obj->hash, s->obj_id);
+            if (!(p->disabled_features & HYBMEM_DISABLE_DEDUP))
+                dedup_remove(p, obj->hash, s->obj_id);
             if (obj->spilled) {
                 spill_reclaim_slot(p, obj->spill_off);
                 p->stats.count_spilled--;
@@ -687,6 +708,14 @@ int hybmem_set_codec(hybmem_pool_t *pool, hybmem_codec_t codec) {
     return 0;
 }
 
+int hybmem_set_disabled_features(hybmem_pool_t *pool, unsigned flags) {
+    const unsigned allowed = HYBMEM_DISABLE_ZERO | HYBMEM_DISABLE_DEDUP |
+                             HYBMEM_DISABLE_ENTROPY_GATE | HYBMEM_DISABLE_BASEZERO;
+    if (!pool || (flags & ~allowed) || pool->stats.live_pages != 0) return -1;
+    pool->disabled_features = flags;
+    return 0;
+}
+
 int hybmem_enable_hot_cache(hybmem_pool_t *pool, size_t max_hot_pages) {
     if (!pool || max_hot_pages == 0) return -1;
     if (max_hot_pages > pool->max_pages) max_hot_pages = pool->max_pages;
@@ -724,13 +753,12 @@ int hybmem_enable_hot_cache(hybmem_pool_t *pool, size_t max_hot_pages) {
 int hybmem_put_page(hybmem_pool_t *pool, size_t page_id, const uint8_t *src4k) {
     if (!pool || !src4k || page_id >= pool->max_pages) return -1;
     uint64_t t0 = now_ns();
-    hot_invalidate(pool, page_id);
-
     hyb_slot_t *s = &pool->slots[page_id];
-    if (s->mode != HYBMEM_MODE_EMPTY) release_slot(pool, s);
 
     /* Tier 0a: All-zero page (0 bytes stored) */
-    if (page_is_all_zero(src4k)) {
+    if (!(pool->disabled_features & HYBMEM_DISABLE_ZERO) && page_is_all_zero(src4k)) {
+        hot_invalidate(pool, page_id);
+        release_slot(pool, s);
         s->mode = HYBMEM_MODE_ZERO;
         s->obj_id = -1;
         pool->stats.live_pages++;
@@ -743,44 +771,46 @@ int hybmem_put_page(hybmem_pool_t *pool, size_t page_id, const uint8_t *src4k) {
     /* Tier 0b: Exact SSE4.2 CRC32C same-page deduplication (0 extra bytes).
      * Hardware CRC32C costs ~20ns/page and avoids missing duplicate bursts
      * after long unique streams (e.g. copying two identical 56MB files). */
-    uint64_t h = hash_page(src4k);
-    int32_t dup_id = dedup_lookup(pool, h, src4k);
+    int dedup_enabled = !(pool->disabled_features & HYBMEM_DISABLE_DEDUP);
+    uint64_t h = dedup_enabled ? hash_page(src4k) : 0;
+    int32_t dup_id = dedup_enabled ? dedup_lookup(pool, h, src4k) : -1;
     if (dup_id >= 0) {
-        pool->objs[dup_id].refcount++;
-        s->mode = HYBMEM_MODE_DEDUP;
-        s->obj_id = dup_id;
-        pool->stats.live_pages++;
-        pool->stats.count_dedup++;
+        if (s->mode == HYBMEM_MODE_EMPTY || s->obj_id != dup_id) {
+            pool->objs[dup_id].refcount++;
+            hot_invalidate(pool, page_id);
+            release_slot(pool, s);
+            s->mode = HYBMEM_MODE_DEDUP;
+            s->obj_id = dup_id;
+            pool->stats.live_pages++;
+            pool->stats.count_dedup++;
+        }
         pool->stats.total_put_ns += (now_ns() - t0);
         pool->stats.puts++;
         return 0;
     }
 
-    /* Allocate object slot */
-    int32_t obj_id;
-    if (pool->free_top > 0) obj_id = pool->free_objs[--pool->free_top];
-    else if (pool->next_obj < pool->obj_cap) obj_id = (int32_t)pool->next_obj++;
-    else return -1;
+    hyb_obj_t *old = NULL;
+    if (s->mode != HYBMEM_MODE_EMPTY && s->mode != HYBMEM_MODE_ZERO)
+        old = &pool->objs[s->obj_id];
+    if (pool->free_top == 0 && pool->next_obj == pool->obj_cap &&
+        (!old || old->refcount != 1)) return -1;
 
     uint8_t mode = HYBMEM_MODE_RAW;
     const uint8_t *payload = src4k;
     size_t payload_sz = HYBMEM_PAGE_SIZE;
 
     /* Tier 1: EntropyGate (early-exit 256B probe, threshold 150) */
-    if (entropy_distinct_256(src4k) >= ENTROPY_THRESHOLD) {
-        mode = HYBMEM_MODE_RAW;
-        pool->stats.count_raw_bypass++;
-    } else {
+    if ((pool->disabled_features & HYBMEM_DISABLE_ENTROPY_GATE) ||
+        hybmem_sample_distinct(src4k, ENTROPY_THRESHOLD) < ENTROPY_THRESHOLD) {
         /* Tier 2: BaseZero ONLY if first 64B looks sparse/signed-int16-delta */
         size_t bz_sz = HYBMEM_PAGE_SIZE;
-        if (looks_sparse_or_ptr(src4k)) {
+        if (!(pool->disabled_features & HYBMEM_DISABLE_BASEZERO) && looks_sparse_or_ptr(src4k)) {
             bz_sz = basezero_compress(src4k, pool->scratch);
         }
         if (bz_sz <= (HYBMEM_PAGE_SIZE * 55) / 100) {
             mode = HYBMEM_MODE_BASEZERO;
             payload = pool->scratch;
             payload_sz = bz_sz;
-            pool->stats.count_basezero++;
         } else if (pool->codec == HYBMEM_CODEC_LZAV) {
             /* Tier 3 (default): zero-malloc LZAV 7.2 via reusable pool->lzav_ht (L1/L2 hot!) */
             int bound = lzav_compress_bound(HYBMEM_PAGE_SIZE);
@@ -791,10 +821,6 @@ int hybmem_put_page(hybmem_pool_t *pool, size_t page_id, const uint8_t *src4k) {
                 mode = HYBMEM_MODE_LZAV;
                 payload = pool->scratch;
                 payload_sz = (size_t)lsz;
-                pool->stats.count_lzav++;
-            } else {
-                mode = HYBMEM_MODE_RAW;
-                pool->stats.count_raw_bypass++;
             }
         } else {
             /* Tier 3 (opt-in): zstd fast=2 with stripped frame header */
@@ -805,10 +831,6 @@ int hybmem_put_page(hybmem_pool_t *pool, size_t page_id, const uint8_t *src4k) {
                 mode = HYBMEM_MODE_ZSTD;
                 payload = pool->scratch;
                 payload_sz = zsz;
-                pool->stats.count_zstd++;
-            } else {
-                mode = HYBMEM_MODE_RAW;
-                pool->stats.count_raw_bypass++;
             }
         }
     }
@@ -818,18 +840,24 @@ int hybmem_put_page(hybmem_pool_t *pool, size_t page_id, const uint8_t *src4k) {
     uint32_t slab_idx = 0;
     if (pool->arena_enabled) {
         copy = arena_alloc_obj(pool, payload_sz, &slab_cls, &slab_idx);
-        if (!copy) {
-            pool->free_objs[pool->free_top++] = obj_id; /* fix obj_id leak! */
-            return -1;
+        /* A full class can still overwrite an exclusive slot of sufficient size. */
+        if (!copy && old && old->refcount == 1 && old->data && old->slab_cls >= 0 &&
+            payload_sz <= g_slab_sizes[old->slab_cls]) {
+            copy = old->data;
+            slab_cls = old->slab_cls;
+            slab_idx = old->slab_idx;
+            old->data = NULL;
         }
     } else {
         copy = malloc(payload_sz);
-        if (!copy) {
-            pool->free_objs[pool->free_top++] = obj_id; /* fix obj_id leak! */
-            return -1;
-        }
     }
+    if (!copy) return -1;
     memcpy(copy, payload, payload_sz);
+
+    hot_invalidate(pool, page_id);
+    release_slot(pool, s);
+    int32_t obj_id = pool->free_top ? pool->free_objs[--pool->free_top]
+                                    : (int32_t)pool->next_obj++;
 
     hyb_obj_t *obj = &pool->objs[obj_id];
     obj->hash = h;
@@ -842,24 +870,30 @@ int hybmem_put_page(hybmem_pool_t *pool, size_t page_id, const uint8_t *src4k) {
     obj->slab_idx = slab_idx;
     obj->spill_off = 0;
 
-    dedup_insert(pool, h, obj_id);
+    if (dedup_enabled) dedup_insert(pool, h, obj_id);
 
     s->mode = mode;
     s->obj_id = obj_id;
     pool->stats.live_pages++;
     pool->stats.stored_bytes += payload_sz;
+    switch (mode) {
+    case HYBMEM_MODE_BASEZERO: pool->stats.count_basezero++; break;
+    case HYBMEM_MODE_ZSTD: pool->stats.count_zstd++; break;
+    case HYBMEM_MODE_LZAV: pool->stats.count_lzav++; break;
+    default: pool->stats.count_raw_bypass++; break;
+    }
     maybe_evict_for_budget(pool);
     pool->stats.total_put_ns += (now_ns() - t0);
     pool->stats.puts++;
     return 0;
 }
 
-int hybmem_get_page(hybmem_pool_t *pool, size_t page_id, uint8_t *dst4k) {
-    if (!pool || !dst4k || page_id >= pool->max_pages) return -1;
+int hybmem_read_page(hybmem_pool_t *pool, size_t page_id, uint8_t *dst4k) {
+    if (!pool || !dst4k || page_id >= pool->max_pages) return -EINVAL;
     uint64_t t0 = now_ns();
 
     hyb_slot_t *s = &pool->slots[page_id];
-    if (s->mode == HYBMEM_MODE_EMPTY) return -1;
+    if (s->mode == HYBMEM_MODE_EMPTY) return -ENOENT;
 
     /* Fast path: Hot-4KB Clock cache hit (~0.3us memcpy, sets second-chance ref-bit!) */
     if (pool->hot_cap > 0 && pool->hot_slot_of[page_id] >= 0) {
@@ -885,7 +919,11 @@ int hybmem_get_page(hybmem_pool_t *pool, size_t page_id, uint8_t *dst4k) {
     }
     pool->stats.total_get_ns += (now_ns() - t0);
     pool->stats.gets++;
-    return rc;
+    return rc == 0 ? 0 : -EIO;
+}
+
+int hybmem_get_page(hybmem_pool_t *pool, size_t page_id, uint8_t *dst4k) {
+    return hybmem_read_page(pool, page_id, dst4k) == 0 ? 0 : -1;
 }
 
 int hybmem_free_page(hybmem_pool_t *pool, size_t page_id) {
@@ -899,7 +937,8 @@ void hybmem_get_stats(const hybmem_pool_t *pool, hybmem_stats_t *out) {
     if (!pool || !out) return;
     *out = pool->stats;
     out->logical_bytes = out->live_pages * HYBMEM_PAGE_SIZE;
-    size_t meta = pool->max_pages * (sizeof(hyb_slot_t) + sizeof(hyb_obj_t) + sizeof(int32_t))
+    size_t meta = sizeof(*pool) + ZSTD_sizeof_CCtx(pool->cctx) + ZSTD_sizeof_DCtx(pool->dctx)
+                + pool->max_pages * (sizeof(hyb_slot_t) + sizeof(hyb_obj_t) + sizeof(int32_t))
                 + pool->dedup_cap * sizeof(dedup_ent_t);
     if (pool->spill_fd >= 0) {
         meta += SPILL_COALESCE_BYTES + pool->spill_free_cap * sizeof(uint32_t);
