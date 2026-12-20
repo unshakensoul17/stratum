@@ -17,6 +17,7 @@
  */
 
 #include "hybmem.h"
+#include "hybmem_sharded.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/io_uring.h>
@@ -159,9 +160,43 @@ static int ublk_ctrl_cmd(struct raw_ring *ctrl, int ctrl_fd, unsigned cmd_op,
     return res;
 }
 
-static void print_stats(const hybmem_pool_t *pool, const char *label) {
+/* Unified backend handle: single pool (shards=1) or multi-core sharded pool (shards>1) */
+typedef struct {
+    int                   use_shards;
+    hybmem_pool_t        *single;
+    hybmem_shard_pool_t  *sharded;
+} hyb_backend_t;
+
+static int backend_put(hyb_backend_t *b, size_t pg, const uint8_t *src4k) {
+    return b->use_shards ? hybmem_shard_put_page(b->sharded, pg, src4k)
+                         : hybmem_put_page(b->single, pg, src4k);
+}
+
+static int backend_get(hyb_backend_t *b, size_t pg, uint8_t *dst4k) {
+    return b->use_shards ? hybmem_shard_get_page(b->sharded, pg, dst4k)
+                         : hybmem_get_page(b->single, pg, dst4k);
+}
+
+static int backend_free(hyb_backend_t *b, size_t pg) {
+    return b->use_shards ? hybmem_shard_free_page(b->sharded, pg)
+                         : hybmem_free_page(b->single, pg);
+}
+
+static void backend_stats(const hyb_backend_t *b, hybmem_stats_t *out) {
+    if (b->use_shards) hybmem_shard_get_stats(b->sharded, out);
+    else hybmem_get_stats(b->single, out);
+}
+
+static void backend_destroy(hyb_backend_t *b) {
+    if (b->use_shards) hybmem_shard_destroy(b->sharded);
+    else hybmem_destroy(b->single);
+    b->single = NULL;
+    b->sharded = NULL;
+}
+
+static void print_stats(const hyb_backend_t *b, const char *label) {
     hybmem_stats_t st;
-    hybmem_get_stats(pool, &st);
+    backend_stats(b, &st);
     fprintf(stderr,
             "[hybmem-ublk %s] live=%zu/%zu (%.1f MiB -> %.2f MiB RAM, ratio=%.2fx, total=%.2fx) "
             "zero=%llu dedup=%llu raw=%llu bz=%llu lzav=%llu zstd=%llu spilled=%llu "
@@ -191,7 +226,7 @@ static inline uint64_t ublk_user_copy_offset(uint16_t q_id, uint16_t tag, uint32
 }
 
 /* ---------- Core hybmem IO dispatch (shared by live loop & selftest) ---------- */
-static int hybmem_handle_io(hybmem_pool_t *pool, uint8_t op,
+static int hybmem_handle_io(hyb_backend_t *b, uint8_t op,
                             uint64_t byte_off, uint32_t byte_len,
                             uint8_t *buf, uint64_t dev_bytes) {
     uint8_t page_buf[HYBMEM_PAGE_SIZE];
@@ -202,7 +237,7 @@ static int hybmem_handle_io(hybmem_pool_t *pool, uint8_t op,
         uint64_t start_pg = (byte_off + HYBMEM_PAGE_SIZE - 1) / HYBMEM_PAGE_SIZE;
         uint64_t end_pg   = (byte_off + byte_len) / HYBMEM_PAGE_SIZE;
         for (uint64_t pg = start_pg; pg < end_pg; pg++) {
-            hybmem_free_page(pool, (size_t)pg);
+            backend_free(b, (size_t)pg);
         }
         return (int)byte_len;
     }
@@ -215,11 +250,11 @@ static int hybmem_handle_io(hybmem_pool_t *pool, uint8_t op,
             size_t chunk = HYBMEM_PAGE_SIZE - pg_off;
             if (chunk > rem) chunk = rem;
             if (pg_off == 0 && chunk == HYBMEM_PAGE_SIZE) {
-                if (hybmem_put_page(pool, pg, buf + off) != 0) return -EIO;
+                if (backend_put(b, pg, buf + off) != 0) return -EIO;
             } else {
-                if (hybmem_get_page(pool, pg, page_buf) != 0) memset(page_buf, 0, HYBMEM_PAGE_SIZE);
+                if (backend_get(b, pg, page_buf) != 0) memset(page_buf, 0, HYBMEM_PAGE_SIZE);
                 memcpy(page_buf + pg_off, buf + off, chunk);
-                if (hybmem_put_page(pool, pg, page_buf) != 0) return -EIO;
+                if (backend_put(b, pg, page_buf) != 0) return -EIO;
             }
             pos += chunk; off += (uint32_t)chunk; rem -= (uint32_t)chunk;
         }
@@ -233,7 +268,7 @@ static int hybmem_handle_io(hybmem_pool_t *pool, uint8_t op,
             size_t pg_off = (size_t)(pos % HYBMEM_PAGE_SIZE);
             size_t chunk = HYBMEM_PAGE_SIZE - pg_off;
             if (chunk > rem) chunk = rem;
-            if (hybmem_get_page(pool, pg, page_buf) != 0) memset(page_buf, 0, HYBMEM_PAGE_SIZE);
+            if (backend_get(b, pg, page_buf) != 0) memset(page_buf, 0, HYBMEM_PAGE_SIZE);
             memcpy(buf + off, page_buf + pg_off, chunk);
             pos += chunk; off += (uint32_t)chunk; rem -= (uint32_t)chunk;
         }
@@ -252,34 +287,42 @@ static int run_selftest(void) {
     }
     ring_destroy(&r);
 
-    /* 2. Verify ublk op dispatcher (WRITE/READ/RMW/FLUSH/DISCARD/WRITE_ZEROES) */
+    /* 2. Verify ublk op dispatcher on BOTH single and 4-shard pools */
     const uint64_t dev_bytes = 16ULL * 1024 * 1024;
-    hybmem_pool_t *pool = hybmem_create(dev_bytes / HYBMEM_PAGE_SIZE);
-    if (!pool) return 2;
+    for (int mode = 0; mode < 2; mode++) {
+        hyb_backend_t b = {0};
+        if (mode == 0) {
+            b.single = hybmem_create(dev_bytes / HYBMEM_PAGE_SIZE);
+            if (!b.single) return 2;
+        } else {
+            b.use_shards = 1;
+            b.sharded = hybmem_shard_create(dev_bytes / HYBMEM_PAGE_SIZE, 4);
+            if (!b.sharded) return 2;
+        }
 
-    uint8_t *wbuf = aligned_alloc(HYBMEM_PAGE_SIZE, 65536);
-    uint8_t *rbuf = aligned_alloc(HYBMEM_PAGE_SIZE, 65536);
-    for (size_t i = 0; i < 65536; i++) wbuf[i] = (uint8_t)('a' + (i % 26));
+        uint8_t *wbuf = aligned_alloc(HYBMEM_PAGE_SIZE, 65536);
+        uint8_t *rbuf = aligned_alloc(HYBMEM_PAGE_SIZE, 65536);
+        for (size_t i = 0; i < 65536; i++) wbuf[i] = (uint8_t)('a' + (i % 26));
 
-    if (hybmem_handle_io(pool, UBLK_IO_OP_WRITE, 0, 65536, wbuf, dev_bytes) != 65536) return 3;
-    if (hybmem_handle_io(pool, UBLK_IO_OP_READ,  0, 65536, rbuf, dev_bytes) != 65536) return 4;
-    if (memcmp(wbuf, rbuf, 65536) != 0) return 5;
+        if (hybmem_handle_io(&b, UBLK_IO_OP_WRITE, 0, 65536, wbuf, dev_bytes) != 65536) return 3;
+        if (hybmem_handle_io(&b, UBLK_IO_OP_READ,  0, 65536, rbuf, dev_bytes) != 65536) return 4;
+        if (memcmp(wbuf, rbuf, 65536) != 0) return 5;
 
-    /* Partial unaligned RMW */
-    uint8_t patch[] = "UBLK-RMW-OK!";
-    if (hybmem_handle_io(pool, UBLK_IO_OP_WRITE, 4096 + 512, 12, patch, dev_bytes) != 12) return 6;
-    if (hybmem_handle_io(pool, UBLK_IO_OP_READ,  4096, 4096, rbuf, dev_bytes) != 4096) return 7;
-    if (memcmp(rbuf + 512, patch, 12) != 0) return 8;
+        uint8_t patch[] = "UBLK-RMW-OK!";
+        if (hybmem_handle_io(&b, UBLK_IO_OP_WRITE, 4096 + 512, 12, patch, dev_bytes) != 12) return 6;
+        if (hybmem_handle_io(&b, UBLK_IO_OP_READ,  4096, 4096, rbuf, dev_bytes) != 4096) return 7;
+        if (memcmp(rbuf + 512, patch, 12) != 0) return 8;
 
-    if (hybmem_handle_io(pool, UBLK_IO_OP_FLUSH, 0, 0, NULL, dev_bytes) != 0) return 9;
-    if (hybmem_handle_io(pool, UBLK_IO_OP_DISCARD, 0, 65536, NULL, dev_bytes) != 65536) return 10;
-    if (hybmem_handle_io(pool, UBLK_IO_OP_READ, 0, 4096, rbuf, dev_bytes) != 4096) return 11;
-    for (int i = 0; i < 4096; i++) if (rbuf[i] != 0) return 12;
+        if (hybmem_handle_io(&b, UBLK_IO_OP_FLUSH, 0, 0, NULL, dev_bytes) != 0) return 9;
+        if (hybmem_handle_io(&b, UBLK_IO_OP_DISCARD, 0, 65536, NULL, dev_bytes) != 65536) return 10;
+        if (hybmem_handle_io(&b, UBLK_IO_OP_READ, 0, 4096, rbuf, dev_bytes) != 4096) return 11;
+        for (int i = 0; i < 4096; i++) if (rbuf[i] != 0) return 12;
 
-    print_stats(pool, "SELFTEST-PASSED");
-    free(wbuf); free(rbuf);
-    hybmem_destroy(pool);
-    printf("hybmem-ublk selftest: raw io_uring(SQE128) + ublk OP dispatch PASSED\n");
+        print_stats(&b, mode == 0 ? "SELFTEST-SINGLE" : "SELFTEST-4SHARD");
+        free(wbuf); free(rbuf);
+        backend_destroy(&b);
+    }
+    printf("hybmem-ublk selftest: raw io_uring(SQE128) + ublk OP dispatch (single + 4-shard) PASSED\n");
     return 0;
 }
 
@@ -287,7 +330,7 @@ static void usage(const char *prog) {
     fprintf(stderr,
             "Usage:\n"
             "  %s --selftest\n"
-            "  sudo %s [--dev-id 0] [--size-mb 512] [--arena-mb 128] [--hot-cache-mb 16] "
+            "  sudo %s [--dev-id 0] [--size-mb 512] [--shards 1] [--arena-mb 128] [--hot-cache-mb 16] "
             "[--spill-file /path --ram-budget-mb 64] [--codec lzav|zstd] [--mlock]\n",
             prog, prog);
 }
@@ -295,7 +338,7 @@ static void usage(const char *prog) {
 int main(int argc, char **argv) {
     int do_selftest = 0, do_mlock = 0;
     int dev_id = 0;
-    size_t size_mb = 512, arena_mb = 0, hot_cache_mb = 0, ram_budget_mb = 0;
+    size_t size_mb = 512, shards = 1, arena_mb = 0, hot_cache_mb = 0, ram_budget_mb = 0;
     const char *spill_file = NULL, *codec_name = "lzav";
 
     for (int i = 1; i < argc; i++) {
@@ -303,6 +346,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--mlock") == 0) do_mlock = 1;
         else if (strcmp(argv[i], "--dev-id") == 0 && i + 1 < argc) dev_id = atoi(argv[++i]);
         else if (strcmp(argv[i], "--size-mb") == 0 && i + 1 < argc) size_mb = (size_t)strtoull(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--shards") == 0 && i + 1 < argc) shards = (size_t)strtoull(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--arena-mb") == 0 && i + 1 < argc) arena_mb = (size_t)strtoull(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--hot-cache-mb") == 0 && i + 1 < argc) hot_cache_mb = (size_t)strtoull(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--spill-file") == 0 && i + 1 < argc) spill_file = argv[++i];
@@ -323,29 +367,39 @@ int main(int argc, char **argv) {
 
     uint64_t dev_bytes = (uint64_t)size_mb * 1024 * 1024;
     size_t num_pages = (size_t)(dev_bytes / HYBMEM_PAGE_SIZE);
-    hybmem_pool_t *pool = hybmem_create(num_pages);
-    if (!pool) { fprintf(stderr, "hybmem_create failed\n"); return 1; }
-    hybmem_set_codec(pool, strcmp(codec_name, "zstd") == 0 ? HYBMEM_CODEC_ZSTD : HYBMEM_CODEC_LZAV);
-    if (arena_mb > 0 && hybmem_enable_arena(pool, arena_mb * 1024 * 1024) != 0) {
-        perror("hybmem_enable_arena"); hybmem_destroy(pool); return 1;
-    }
-    if (hot_cache_mb > 0 && hybmem_enable_hot_cache(pool, (hot_cache_mb * 1024 * 1024) / HYBMEM_PAGE_SIZE) != 0) {
-        perror("hybmem_enable_hot_cache"); hybmem_destroy(pool); return 1;
-    }
-    if (spill_file && ram_budget_mb > 0 && hybmem_enable_spill(pool, spill_file, ram_budget_mb * 1024 * 1024) != 0) {
-        perror("hybmem_enable_spill"); hybmem_destroy(pool); return 1;
+    hyb_backend_t backend = {0};
+    if (shards > 1) {
+        backend.use_shards = 1;
+        backend.sharded = hybmem_shard_create(num_pages, shards);
+        if (!backend.sharded) { fprintf(stderr, "hybmem_shard_create failed\n"); return 1; }
+        if (arena_mb > 0 && hybmem_shard_enable_arena(backend.sharded, arena_mb * 1024 * 1024) != 0) {
+            perror("hybmem_shard_enable_arena"); backend_destroy(&backend); return 1;
+        }
+    } else {
+        backend.single = hybmem_create(num_pages);
+        if (!backend.single) { fprintf(stderr, "hybmem_create failed\n"); return 1; }
+        hybmem_set_codec(backend.single, strcmp(codec_name, "zstd") == 0 ? HYBMEM_CODEC_ZSTD : HYBMEM_CODEC_LZAV);
+        if (arena_mb > 0 && hybmem_enable_arena(backend.single, arena_mb * 1024 * 1024) != 0) {
+            perror("hybmem_enable_arena"); backend_destroy(&backend); return 1;
+        }
+        if (hot_cache_mb > 0 && hybmem_enable_hot_cache(backend.single, (hot_cache_mb * 1024 * 1024) / HYBMEM_PAGE_SIZE) != 0) {
+            perror("hybmem_enable_hot_cache"); backend_destroy(&backend); return 1;
+        }
+        if (spill_file && ram_budget_mb > 0 && hybmem_enable_spill(backend.single, spill_file, ram_budget_mb * 1024 * 1024) != 0) {
+            perror("hybmem_enable_spill"); backend_destroy(&backend); return 1;
+        }
     }
 
     int ctrl_fd = open(UBLK_CTRL_DEV, O_RDWR);
     if (ctrl_fd < 0) {
         perror(UBLK_CTRL_DEV " (run: sudo modprobe ublk_drv)");
-        hybmem_destroy(pool);
+        backend_destroy(&backend);
         return 1;
     }
 
     struct raw_ring ctrl_ring, io_ring;
     if (ring_init(&ctrl_ring, 16, IORING_SETUP_SQE128) != 0) {
-        perror("ctrl ring_init"); close(ctrl_fd); hybmem_destroy(pool); return 1;
+        perror("ctrl ring_init"); close(ctrl_fd); backend_destroy(&backend); return 1;
     }
 
     struct ublksrv_ctrl_dev_info info;
@@ -367,7 +421,7 @@ int main(int argc, char **argv) {
     int rc = ublk_ctrl_cmd(&ctrl_ring, ctrl_fd, UBLK_U_CMD_ADD_DEV, &ccmd);
     if (rc < 0) {
         fprintf(stderr, "UBLK_U_CMD_ADD_DEV failed: %s\n", strerror(-rc));
-        ring_destroy(&ctrl_ring); close(ctrl_fd); hybmem_destroy(pool); return 1;
+        ring_destroy(&ctrl_ring); close(ctrl_fd); backend_destroy(&backend); return 1;
     }
 
     struct ublk_params params;
@@ -443,7 +497,7 @@ int main(int argc, char **argv) {
             dev_id, size_mb, codec_name, UBLK_QD);
 
     while (!g_stop) {
-        if (g_stats) { g_stats = 0; print_stats(pool, "STATS"); }
+        if (g_stats) { g_stats = 0; print_stats(&backend, "STATS"); }
         rc = ring_enter_wait(&io_ring, 0, 1);
         if (rc < 0 && errno == EINTR) continue;
         if (rc < 0) break;
@@ -468,17 +522,17 @@ int main(int argc, char **argv) {
                 uint64_t uoff = ublk_user_copy_offset(0, tag, 0);
                 ssize_t r = pread(ublkc_fd, bounce, byte_len, (off_t)uoff);
                 res = (r == (ssize_t)byte_len)
-                    ? hybmem_handle_io(pool, op, byte_off, byte_len, bounce, dev_bytes)
+                    ? hybmem_handle_io(&backend, op, byte_off, byte_len, bounce, dev_bytes)
                     : -EIO;
             } else if (op == UBLK_IO_OP_READ) {
-                res = hybmem_handle_io(pool, op, byte_off, byte_len, bounce, dev_bytes);
+                res = hybmem_handle_io(&backend, op, byte_off, byte_len, bounce, dev_bytes);
                 if (res >= 0) {
                     uint64_t uoff = ublk_user_copy_offset(0, tag, 0);
                     ssize_t w = pwrite(ublkc_fd, bounce, byte_len, (off_t)uoff);
                     if (w != (ssize_t)byte_len) res = -EIO;
                 }
             } else {
-                res = hybmem_handle_io(pool, op, byte_off, byte_len, NULL, dev_bytes);
+                res = hybmem_handle_io(&backend, op, byte_off, byte_len, NULL, dev_bytes);
             }
 
             struct io_uring_sqe *sqe = ring_get_sqe(&io_ring);
@@ -499,7 +553,7 @@ int main(int argc, char **argv) {
         if (to_submit > 0) ring_enter_wait(&io_ring, to_submit, 0);
     }
 
-    print_stats(pool, "FINAL");
+    print_stats(&backend, "FINAL");
     memset(&ccmd, 0, sizeof(ccmd));
     ccmd.dev_id = (uint32_t)dev_id;
     ccmd.queue_id = (uint16_t)-1;
@@ -516,6 +570,6 @@ del_dev:
     ublk_ctrl_cmd(&ctrl_ring, ctrl_fd, UBLK_U_CMD_DEL_DEV, &ccmd);
     ring_destroy(&ctrl_ring);
     close(ctrl_fd);
-    hybmem_destroy(pool);
+    backend_destroy(&backend);
     return 0;
 }

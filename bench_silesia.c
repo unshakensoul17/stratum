@@ -188,7 +188,7 @@ int main(int argc, char **argv) {
         uint8_t *buf = NULL;
         size_t n = load_file(path, &buf);
         if (n == 0) continue;
-        snprintf(files[nf].name, sizeof(files[nf].name), "%s", de->d_name);
+        snprintf(files[nf].name, sizeof(files[nf].name), "%.63s", de->d_name);
         files[nf].buf = buf;
         files[nf].bytes = n;
         files[nf].pages = n / PAGE_SIZE;
